@@ -1,0 +1,392 @@
+cros_ec: make the keyboard of an 18 column chrome ec usable, with tracing
+
+- EC_CMD_GET_NEXT_EVENT is sent as version 3, whose key matrix has 18
+  columns, stepping down to version 0 if the ec doesn't know it. the reply
+  is as long as the event, so any length from one byte up is accepted.
+  depthcharge uses version 3 on this board.
+- CROS_EC_KEYSCAN_COLS goes from 13 to 18.
+- key_matrix: keymap entries outside the matrix are skipped instead of
+  written past the end of the map (newer cros-ec keymaps have an fn layer in
+  rows above the real ones), and keycodes that don't fit a byte are left
+  out instead of aliasing another key.
+- cros_ec_spi: 200 microseconds with chip select released before every
+  packet (depthcharge's CsCooldownUs), the transfer result is checked before
+  the byte it returned, and the first twelve packets and every failed one
+  are printed.
+- cros_ec: probe says what hello, the version and the protocol info returned.
+- cros_ec_keyb: counts how polling went, stops asking an ec that failed five
+  times in a row, and has an "eckeys" command that prints what arrives.
+
+diff --git a/drivers/input/cros_ec_keyb.c b/drivers/input/cros_ec_keyb.c
+index dd1e1bc4..dcb89f38 100644
+--- a/drivers/input/cros_ec_keyb.c
++++ b/drivers/input/cros_ec_keyb.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2012 The Chromium OS Authors.
+  */
+ 
++#include <command.h>
+ #include <cros_ec.h>
+ #include <dm.h>
+ #include <errno.h>
+@@ -13,6 +14,9 @@
+ #include <key_matrix.h>
+ #include <log.h>
+ #include <stdio_dev.h>
++#include <time.h>
++#include <vsprintf.h>
++#include <linux/delay.h>
+ 
+ enum {
+ 	KBC_MAX_KEYS		= 8,	/* Maximum keys held down at once */
+@@ -28,6 +32,19 @@ struct cros_ec_keyb_priv {
+ 	int ghost_filter;		/* 1 to enable ghost filter, else 0 */
+ };
+ 
++/* what the polling has seen, for the eckeys command */
++static struct {
++	bool verbose;
++	unsigned int idle;	/* the ec had no event */
++	unsigned int events;	/* events of any type */
++	unsigned int scans;	/* key matrix scans */
++	unsigned int failed;
++	int last_error;
++} stats;
++
++#define MAX_FAILED_POLLS	5
++static int failed_in_a_row;
++
+ /**
+  * Check the keyboard controller and return a list of key matrix positions
+  * for which a key is pressed
+@@ -45,21 +62,32 @@ static int check_for_keys(struct udevice *dev, struct key_matrix_key *keys,
+ 	struct key_matrix_key *key;
+ 	static struct mbkp_keyscan last_scan;
+ 	static bool last_scan_valid;
+-	struct ec_response_get_next_event event;
++	struct ec_response_get_next_event_v3 event;
+ 	struct mbkp_keyscan *scan = (struct mbkp_keyscan *)
+ 				    &event.data.key_matrix;
+ 	unsigned int row, col, bit, data;
+ 	int num_keys;
+ 	int ret;
+ 
++	if (failed_in_a_row >= MAX_FAILED_POLLS)
++		return -EIO;
++
+ 	/* Get pending MKBP event. It may not be a key matrix event. */
+ 	do {
+ 		ret = cros_ec_get_next_event(dev->parent, &event);
+ 		/* The EC has no events for us at this time. */
+-		if (ret == -EC_RES_UNAVAILABLE)
++		if (ret == -EC_RES_UNAVAILABLE) {
++			failed_in_a_row = 0;
++			stats.idle++;
+ 			return -EIO;
+-		else if (ret)
++		} else if (ret) {
+ 			break;
++		}
++		stats.events++;
++		if (stats.verbose &&
++		    event.event_type != EC_MKBP_EVENT_KEY_MATRIX)
++			printf("ec-keyb: event type %d, not a key\n",
++			       event.event_type);
+ 	} while (event.event_type != EC_MKBP_EVENT_KEY_MATRIX);
+ 
+ 	/* Try the old command if the EC doesn't support the above. */
+@@ -69,10 +97,20 @@ static int check_for_keys(struct udevice *dev, struct key_matrix_key *keys,
+ 			return -EIO;
+ 		}
+ 	} else if (ret) {
+-		debug("%s: Error getting next MKBP event. (%d)\n",
+-		      __func__, ret);
++		stats.failed++;
++		stats.last_error = ret;
++		/*
++		 * every console poll ends up here and a failing transfer
++		 * takes its whole timeout, so a dead ec would slow everything
++		 * else to a crawl
++		 */
++		if (++failed_in_a_row == MAX_FAILED_POLLS)
++			printf("ec-keyb: %d polls in a row failed (last error %d), not asking the ec again\n",
++			       MAX_FAILED_POLLS, ret);
+ 		return -EIO;
+ 	}
++	failed_in_a_row = 0;
++	stats.scans++;
+ 	*samep = last_scan_valid && !memcmp(&last_scan, scan, sizeof(*scan));
+ 
+ 	/*
+@@ -91,6 +129,9 @@ static int check_for_keys(struct udevice *dev, struct key_matrix_key *keys,
+ 
+ 			data = scan->data[bit / 8];
+ 			if ((data & mask) && num_keys < max_count) {
++				if (stats.verbose)
++					printf("ec-keyb: down row %u col %u\n",
++					       row, col);
+ 				key = keys + num_keys++;
+ 				key->row = row;
+ 				key->col = col;
+@@ -238,6 +279,47 @@ static int cros_ec_kbd_probe(struct udevice *dev)
+ static const struct keyboard_ops cros_ec_kbd_ops = {
+ };
+ 
++/*
++ * a self-running keyboard test for a machine with no other way in: says how
++ * the polling went even when no key arrives
++ */
++static int do_eckeys(struct cmd_tbl *cmdtp, int flag, int argc,
++		     char *const argv[])
++{
++	ulong secs = argc > 1 ? dectoul(argv[1], NULL) : 20;
++	ulong start = get_timer(0);
++	int chars = 0;
++
++	if (!stdio_get_by_name("cros-ec-keyb"))
++		printf("eckeys: there is no cros-ec-keyb input device, its probe failed\n");
++	printf("press keys on the built-in keyboard now, for %lu seconds\n",
++	       secs);
++	memset(&stats, '\0', sizeof(stats));
++	stats.verbose = true;
++	while (get_timer(start) < secs * 1000) {
++		if (tstc()) {
++			int c = getchar();
++
++			printf("key %d: 0x%02x '%c'\n", ++chars, c,
++			       c >= ' ' && c < 0x7f ? c : '.');
++		}
++		mdelay(5);
++	}
++	stats.verbose = false;
++	printf("eckeys: %d characters. ec polls: %u with no event, %u events, %u key scans, %u failed",
++	       chars, stats.idle, stats.events, stats.scans, stats.failed);
++	if (stats.failed)
++		printf(" (last error %d)", stats.last_error);
++	printf("\n");
++
++	return 0;
++}
++
++U_BOOT_CMD(eckeys, 2, 0, do_eckeys,
++	   "test the chrome ec keyboard",
++	   "[seconds]\n"
++	   "    - print what arrives from the keyboard and how polling the ec went");
++
+ static const struct udevice_id cros_ec_kbd_ids[] = {
+ 	{ .compatible = "google,cros-ec-keyb" },
+ 	{ }
+diff --git a/drivers/input/key_matrix.c b/drivers/input/key_matrix.c
+index 2e631660..b40ebf96 100644
+--- a/drivers/input/key_matrix.c
++++ b/drivers/input/key_matrix.c
+@@ -126,8 +126,16 @@ static uchar *create_keymap(struct key_matrix *config, const u32 *data, int len,
+ 		row = (tmp >> 24) & 0xff;
+ 		col = (tmp >> 16) & 0xff;
+ 		key_code = tmp & 0xffff;
++		/*
++		 * newer cros-ec keymaps carry a second layer for the fn key
++		 * in rows past the real matrix. there's no room for it here.
++		 */
++		if (row >= config->num_rows || col >= config->num_cols)
++			continue;
+ 		entry = row * config->num_cols + col;
+-		map[entry] = key_code;
++		/* the map holds bytes: don't let a wide keycode alias a key */
++		map[entry] = key_code > 0xff && key_code != map_keycode ?
++			     0 : key_code;
+ 		debug("   map %d, %d: pos=%d, keycode=%d\n", row, col,
+ 		      entry, key_code);
+ 		if (pos && map_keycode == key_code)
+diff --git a/drivers/misc/cros_ec.c b/drivers/misc/cros_ec.c
+index e163224b..4e39c77d 100644
+--- a/drivers/misc/cros_ec.c
++++ b/drivers/misc/cros_ec.c
+@@ -421,15 +421,28 @@ int cros_ec_scan_keyboard(struct udevice *dev, struct mbkp_keyscan *scan)
+ }
+ 
+ int cros_ec_get_next_event(struct udevice *dev,
+-			   struct ec_response_get_next_event *event)
++			   struct ec_response_get_next_event_v3 *event)
+ {
++	/*
++	 * version 3 carries 18 matrix columns, version 0 only 13. an ec
++	 * with a wide keyboard doesn't hand key events to a version 0
++	 * request, so start high and step down once if the ec is too old.
++	 */
++	static int version = 3;
+ 	int ret;
+ 
+-	ret = ec_command(dev, EC_CMD_GET_NEXT_EVENT, 0, NULL, 0,
+-			 event, sizeof(*event));
++	memset(event, '\0', sizeof(*event));
++	ret = ec_command(dev, EC_CMD_GET_NEXT_EVENT, version, NULL, 0, event,
++			 version ? sizeof(*event) :
++			 sizeof(struct ec_response_get_next_event));
++	if (ret == -EC_RES_INVALID_VERSION && version) {
++		version = 0;
++		ret = ec_command(dev, EC_CMD_GET_NEXT_EVENT, 0, NULL, 0, event,
++				 sizeof(struct ec_response_get_next_event));
++	}
+ 	if (ret < 0)
+ 		return ret;
+-	else if (ret != sizeof(*event))
++	else if (ret < 1)
+ 		return -EC_RES_INVALID_RESPONSE;
+ 
+ 	return 0;
+@@ -1211,7 +1224,9 @@ int cros_ec_get_ldo(struct udevice *dev, uint8_t index, uint8_t *state)
+ int cros_ec_register(struct udevice *dev)
+ {
+ 	struct cros_ec_dev *cdev = dev_get_uclass_priv(dev);
++	struct ec_response_get_protocol_info info;
+ 	char id[MSG_BYTES];
++	int ret;
+ 
+ 	cdev->dev = dev;
+ 	gpio_request_by_name(dev, "ec-interrupt", 0, &cdev->ec_int,
+@@ -1219,14 +1234,28 @@ int cros_ec_register(struct udevice *dev)
+ 	cdev->optimise_flash_write = dev_read_bool(dev, "optimise-flash-write");
+ 
+ 	if (cros_ec_check_version(dev)) {
+-		debug("%s: Could not detect CROS-EC version\n", __func__);
++		printf("cros-ec %s: no answer to hello in protocol 3 or 2\n",
++		       dev->name);
+ 		return -CROS_EC_ERR_CHECK_VERSION;
+ 	}
++	printf("cros-ec %s: hello answered, protocol %d\n", dev->name,
++	       cdev->protocol_version);
+ 
+ 	if (cros_ec_read_id(dev, id, sizeof(id))) {
+-		debug("%s: Could not read KBC ID\n", __func__);
++		printf("cros-ec %s: could not read the version\n", dev->name);
+ 		return -CROS_EC_ERR_READ_ID;
+ 	}
++	printf("cros-ec %s: version '%s'\n", dev->name, id);
++
++	ret = ec_command(dev, EC_CMD_GET_PROTOCOL_INFO, 0, NULL, 0, &info,
++			 sizeof(info));
++	if (ret < 0)
++		printf("cros-ec %s: protocol info failed: %d\n", dev->name, ret);
++	else
++		printf("cros-ec %s: protocol versions %x, max request %u, max response %u, flags %x\n",
++		       dev->name, info.protocol_versions,
++		       info.max_request_packet_size,
++		       info.max_response_packet_size, info.flags);
+ 
+ 	/* Remember this device for use by the cros_ec command */
+ 	debug("Google Chrome EC v%d CROS-EC driver ready, id '%s'\n",
+diff --git a/drivers/misc/cros_ec_spi.c b/drivers/misc/cros_ec_spi.c
+index e86791c0..04ed7e35 100644
+--- a/drivers/misc/cros_ec_spi.c
++++ b/drivers/misc/cros_ec_spi.c
+@@ -18,42 +18,81 @@
+ #include <log.h>
+ #include <spi.h>
+ #include <time.h>
++#include <linux/delay.h>
++
++/* depthcharge's CsCooldownUs */
++#define CS_COOLDOWN_US	200
++/* how many packets from the start get printed in full: the three of the probe */
++#define TRACE_PACKETS	3
+ 
+ int cros_ec_spi_packet(struct udevice *udev, int out_bytes, int in_bytes)
+ {
+ 	struct cros_ec_dev *dev = dev_get_uclass_priv(udev);
+ 	struct spi_slave *slave = dev_get_parent_priv(dev->dev);
++	static unsigned int count;
++	bool trace = count++ < TRACE_PACKETS;
++	const char *stage = "claim";
++	uint8_t seen[8];
++	int polls = 0;
+ 	ulong start;
+-	uint8_t byte;
+-	int rv;
++	uint8_t byte = 0;
++	int rv, i;
++
++	/* the ec wants chip select released for a while between packets */
++	udelay(CS_COOLDOWN_US);
+ 
+ 	/* Do the transfer */
+ 	if (spi_claim_bus(slave)) {
+-		debug("%s: Cannot claim SPI bus\n", __func__);
++		printf("ec spi #%u: cannot claim the bus\n", count);
+ 		return -1;
+ 	}
+ 
++	stage = "send";
+ 	rv = spi_xfer(slave, out_bytes * 8, dev->dout, NULL, SPI_XFER_BEGIN);
+ 	if (rv)
+ 		goto done;
++	stage = "wait for the frame start";
+ 	start = get_timer(0);
+ 	while (1) {
+ 		rv = spi_xfer(slave, 8, NULL, &byte, 0);
+-		if (byte == SPI_PREAMBLE_END_BYTE)
+-			break;
+ 		if (rv)
+ 			goto done;
++		if (polls < sizeof(seen))
++			seen[polls] = byte;
++		polls++;
++		if (byte == SPI_PREAMBLE_END_BYTE)
++			break;
+ 		if (get_timer(start) > 100) {
+ 			rv = -ETIMEDOUT;
+ 			goto done;
+ 		}
+ 	}
+ 
++	stage = "receive";
+ 	rv = spi_xfer(slave, in_bytes * 8, NULL, dev->din, 0);
+ done:
+-	spi_xfer(slave, 0, NULL, NULL, SPI_XFER_END);
++	/* this one has no data: it's only there to release chip select */
++	if (spi_xfer(slave, 0, NULL, NULL, SPI_XFER_END))
++		printf("ec spi #%u: releasing chip select failed\n", count);
+ 	spi_release_bus(slave);
+ 
++	if (trace || rv) {
++		printf("ec spi #%u: out", count);
++		for (i = 0; i < min(out_bytes, 16); i++)
++			printf(" %02x", dev->dout[i]);
++		printf(", %d wait bytes:", polls);
++		for (i = 0; i < min(polls, (int)sizeof(seen)); i++)
++			printf(" %02x", seen[i]);
++		if (rv) {
++			printf(", failed at '%s': %d\n", stage, rv);
++		} else {
++			printf(", in");
++			for (i = 0; i < min(in_bytes, 24); i++)
++				printf(" %02x", dev->din[i]);
++			printf("\n");
++		}
++	}
++
+ 	if (rv) {
+ 		debug("%s: Cannot complete SPI transfer\n", __func__);
+ 		return -1;
+diff --git a/include/cros_ec.h b/include/cros_ec.h
+index 6e5153ce..7bbb899f 100644
+--- a/include/cros_ec.h
++++ b/include/cros_ec.h
+@@ -76,7 +76,7 @@ struct cros_ec_dev {
+  * would be more correct to call cros_ec_info() at startup and determine the
+  * actual number of keyboard cols from there.
+  */
+-#define CROS_EC_KEYSCAN_COLS 13
++#define CROS_EC_KEYSCAN_COLS 18
+ 
+ /* Information returned by a key scan */
+ struct mbkp_keyscan {
+@@ -126,7 +126,7 @@ int cros_ec_scan_keyboard(struct udevice *dev, struct mbkp_keyscan *scan);
+  * Return: 0 if ok, <0 on error.
+  */
+ int cros_ec_get_next_event(struct udevice *dev,
+-			   struct ec_response_get_next_event *event);
++			   struct ec_response_get_next_event_v3 *event);
+ 
+ /**
+  * Read which image is currently running on the CROS-EC device.

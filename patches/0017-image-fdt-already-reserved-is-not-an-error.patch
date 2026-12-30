@@ -1,0 +1,21 @@
+image-fdt: a reserved region that's already reserved is not an error
+
+mach-snapdragon reserves every /reserved-memory region itself, so the
+generic code then failed on each of the 45 with -EEXIST and said so, at
+start-up and again right before the kernel is started, pushing the lines
+that matter off the screen.
+
+diff --git a/boot/image-fdt.c b/boot/image-fdt.c
+index 7098ab06..ee686781 100644
+--- a/boot/image-fdt.c
++++ b/boot/image-fdt.c
+@@ -112,7 +112,8 @@ static void boot_fdt_handle_region(u64 addr, u64 size, u32 flags, bool free)
+ 		ret = lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &rsv_addr, size,
+ 				    flags);
+ 
+-	if (!ret || ret == -EFAULT) {
++	/* -EEXIST: the board's own memory setup already reserved this one */
++	if (!ret || ret == -EFAULT || (!free && ret == -EEXIST)) {
+ 		debug("   %s fdt memory region%s: addr=%llx size=%llx flags=%x ret=%ld\n",
+ 		      free ? "free" : "reserve", ret ? " failed" : "",
+ 		      (unsigned long long)addr, (unsigned long long)size, flags, ret);

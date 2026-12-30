@@ -1,0 +1,800 @@
+cmd: blsmenu, a boot menu from boot loader specification entries
+
+"blsmenu scan" looks for loader/entries/*.conf on every block device (as a
+/boot partition, a /boot directory, or /boot inside a btrfs root subvolume),
+and fills the bootmenu_N variables: newest version first, rescue entries
+last, grub's saved_entry from grub2/grubenv preselected. the menu itself is
+the ordinary bootmenu command. "blsmenu boot N" loads the entry's kernel and
+initrds, unpacks the kernel if it's an efi zboot image (gzip or zstd) or a
+gzip'd Image, and starts it with booti and the devicetree the firmware
+handed over.
+
+it follows the project's linux loader (loader/init): words starting with $
+in options and initrd are grub variables and are dropped, except
+$kernelopts, which is filled in from grubenv when it's there; entries whose
+kernel file is missing are left out; blsmenu_append is added to every
+cmdline. entries whose kernel is under /uboot-test/ are left out too.
+
+bootmeth_bls isn't used: it offers one entry per partition, knows nothing
+of grubenv and can't unpack zboot.
+
+diff --git a/cmd/Kconfig b/cmd/Kconfig
+index c64ca180..91e4c28e 100644
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -531,6 +531,15 @@ config CMD_BOOTMENU
+ 	help
+ 	  Add an ANSI terminal boot menu command.
+ 
++config CMD_BLSMENU
++	bool "blsmenu"
++	depends on CMD_BOOTMENU && CMD_BOOTI && LMB && GZIP
++	imply ZSTD
++	help
++	  Fill the boot menu from boot loader specification entries
++	  (loader/entries/*.conf) found on block devices, and boot one. Handles
++	  arm64 Image files, gzip'd ones and EFI zboot images.
++
+ config CMD_ADTIMG
+ 	bool "adtimg"
+ 	help
+diff --git a/cmd/Makefile b/cmd/Makefile
+index 7c3db81e..15c4bf92 100644
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -37,6 +37,7 @@ obj-$(CONFIG_CMD_BMP) += bmp.o
+ obj-$(CONFIG_CMD_BOOTCOUNT) += bootcount.o
+ obj-$(CONFIG_CMD_BOOTEFI) += bootefi.o
+ obj-$(CONFIG_CMD_BOOTMENU) += bootmenu.o
++obj-$(CONFIG_CMD_BLSMENU) += blsmenu.o
+ obj-$(CONFIG_CMD_BOOTSTAGE) += bootstage.o
+ obj-$(CONFIG_CMD_BOOTZ) += bootz.o
+ obj-$(CONFIG_CMD_BOOTI) += booti.o
+diff --git a/cmd/blsmenu.c b/cmd/blsmenu.c
+new file mode 100644
+index 00000000..550f5b41
+--- /dev/null
++++ b/cmd/blsmenu.c
+@@ -0,0 +1,742 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * a boot menu from boot loader specification entries (the .conf files in
++ * loader/entries) found on any block device, for kernels that are plain arm64 Images, gzip'd
++ * ones or efi zboot images.
++ *
++ * "blsmenu scan" fills the bootmenu_N variables, so the menu itself is the
++ * ordinary bootmenu command. "blsmenu boot N" loads entry N and runs booti.
++ *
++ * bootmeth_bls isn't used because it shows one entry per partition, has no
++ * notion of grub's saved default and can't unpack a zboot image.
++ */
++
++#include <abuf.h>
++#include <blk.h>
++#include <command.h>
++#include <dm.h>
++#include <env.h>
++#include <fdt_support.h>
++#include <fs.h>
++#include <gzip.h>
++#include <init.h>
++#include <lmb.h>
++#include <malloc.h>
++#include <mapmem.h>
++#include <nvme.h>
++#include <part.h>
++#include <vsprintf.h>
++#include <asm/global_data.h>
++#include <asm/unaligned.h>
++#include <dm/uclass.h>
++#include <linux/ctype.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/zstd.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define MAX_ENTRIES	32
++#define MAX_EXTRA_ITEMS	8
++#define MAX_CONF_SIZE	SZ_64K
++/* room for the unpacked kernel. fedora's is around 70 MiB. */
++#define KERNEL_BUF_SIZE	SZ_256M
++#define ARM64_MAGIC	0x644d5241
++
++struct bls_entry {
++	char *id;		/* file name without .conf */
++	char *title;
++	char *version;
++	char *kernel;
++	char *initrd;		/* space separated */
++	char *options;
++	const char *prefix;
++	struct blk_desc *desc;
++	int part;
++	bool rescue;
++};
++
++static struct bls_entry entries[MAX_ENTRIES];
++static int entry_count;
++static char *saved_entry;
++static char *kernelopts;
++
++/* where the entries directory can be: a /boot partition, /boot as a
++ * directory, and /boot inside fedora's btrfs root subvolume */
++static const char *const prefixes[] = { "/", "/boot/", "/root/boot/" };
++
++/* most fs calls close the filesystem again, so this comes before each one */
++static int mount(struct blk_desc *desc, int part)
++{
++	return fs_set_blk_dev_with_part(desc, part);
++}
++
++static char *path_join(const char *prefix, const char *name)
++{
++	char *path = malloc(strlen(prefix) + strlen(name) + 1);
++
++	if (!path)
++		return NULL;
++	while (*name == '/')
++		name++;
++	sprintf(path, "%s%s", prefix, name);
++
++	return path;
++}
++
++/* reads a small text file. the result is nul terminated. */
++static char *read_text(struct blk_desc *desc, int part, const char *path)
++{
++	loff_t size, got;
++	char *buf;
++
++	if (mount(desc, part) || fs_size(path, &size))
++		return NULL;
++	if (size <= 0 || size > MAX_CONF_SIZE)
++		return NULL;
++	buf = malloc(size + 1);
++	if (!buf)
++		return NULL;
++	if (mount(desc, part) ||
++	    fs_read(path, map_to_sysmem(buf), 0, size, &got) || got != size) {
++		free(buf);
++		return NULL;
++	}
++	buf[size] = '\0';
++
++	return buf;
++}
++
++static void append(char **dst, const char *word, size_t len)
++{
++	size_t old = *dst ? strlen(*dst) : 0;
++	char *p = realloc(*dst, old + len + 2);
++
++	if (!p)
++		return;
++	if (old)
++		p[old++] = ' ';
++	memcpy(p + old, word, len);
++	p[old + len] = '\0';
++	*dst = p;
++}
++
++/*
++ * adds the words of a line to a list. fedora's entries can carry grub
++ * variables: $kernelopts is taken from grubenv if it's there, the others
++ * (like $tuned_params) are empty unless grub sets them, so they're dropped.
++ */
++static void append_words(char **dst, const char *line)
++{
++	while (*line) {
++		const char *end;
++
++		while (*line == ' ' || *line == '\t')
++			line++;
++		end = line;
++		while (*end && *end != ' ' && *end != '\t')
++			end++;
++		if (end == line)
++			break;
++		if (*line != '$')
++			append(dst, line, end - line);
++		else if (kernelopts && end - line == 11 &&
++			 !strncmp(line, "$kernelopts", 11))
++			append(dst, kernelopts, strlen(kernelopts));
++		line = end;
++	}
++}
++
++static void free_entry(struct bls_entry *e)
++{
++	free(e->id);
++	free(e->title);
++	free(e->version);
++	free(e->kernel);
++	free(e->initrd);
++	free(e->options);
++	memset(e, '\0', sizeof(*e));
++}
++
++/* like sort -V: runs of digits compare as numbers */
++static int vercmp(const char *a, const char *b)
++{
++	if (!a)
++		a = "";
++	if (!b)
++		b = "";
++	while (*a && *b) {
++		if (isdigit(*a) && isdigit(*b)) {
++			ulong x = simple_strtoul(a, (char **)&a, 10);
++			ulong y = simple_strtoul(b, (char **)&b, 10);
++
++			if (x != y)
++				return x < y ? -1 : 1;
++		} else {
++			if (*a != *b)
++				return (uchar)*a < (uchar)*b ? -1 : 1;
++			a++;
++			b++;
++		}
++	}
++
++	return *a ? 1 : *b ? -1 : 0;
++}
++
++/* newest version first, rescue entries after everything else */
++static bool sorts_before(const struct bls_entry *a, const struct bls_entry *b)
++{
++	int c;
++
++	if (a->rescue != b->rescue)
++		return !a->rescue;
++	c = vercmp(a->version, b->version);
++	if (c)
++		return c > 0;
++
++	return vercmp(a->id, b->id) > 0;
++}
++
++static void add_entry(struct blk_desc *desc, int part, const char *prefix,
++		      const char *file, char *text)
++{
++	struct bls_entry e = {}, *slot;
++	char *line, *next, *path;
++	int i, exists;
++
++	for (line = text; line && *line; line = next) {
++		char *key = line, *rest, *end;
++
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = '\0';
++		while (*key == ' ' || *key == '\t')
++			key++;
++		rest = key;
++		while (*rest && *rest != ' ' && *rest != '\t')
++			rest++;
++		if (*rest)
++			*rest++ = '\0';
++		while (*rest == ' ' || *rest == '\t')
++			rest++;
++		end = rest + strlen(rest);
++		while (end > rest && (end[-1] == ' ' || end[-1] == '\t' ||
++				      end[-1] == '\r'))
++			*--end = '\0';
++
++		if (!strcmp(key, "title") && !e.title)
++			e.title = strdup(rest);
++		else if (!strcmp(key, "version") && !e.version)
++			e.version = strdup(rest);
++		else if (!strcmp(key, "linux") && !e.kernel)
++			e.kernel = strdup(rest);
++		else if (!strcmp(key, "initrd"))
++			append_words(&e.initrd, rest);
++		else if (!strcmp(key, "options"))
++			append_words(&e.options, rest);
++	}
++
++	e.id = strndup(file, strlen(file) - 5);
++	if (!e.kernel || !e.id) {
++		printf("blsmenu:   %s: no linux line, skipped\n", file);
++		goto drop;
++	}
++	/* test entries that point at boot loader binaries, not kernels */
++	if (!strncmp(e.kernel, "/uboot-test/", 12)) {
++		printf("blsmenu:   %s: linux is under /uboot-test/, skipped\n",
++		       file);
++		goto drop;
++	}
++	path = path_join(prefix, e.kernel);
++	exists = path && !mount(desc, part) && fs_exists(path);
++	free(path);
++	if (!exists) {
++		printf("blsmenu:   %s: %s is not there, skipped\n", file,
++		       e.kernel);
++		goto drop;
++	}
++	if (entry_count == MAX_ENTRIES) {
++		printf("blsmenu:   %s: more than %d entries, skipped\n", file,
++		       MAX_ENTRIES);
++		goto drop;
++	}
++
++	e.rescue = strstr(e.id, "rescue");
++	e.prefix = prefix;
++	e.desc = desc;
++	e.part = part;
++
++	for (i = entry_count; i > 0 && sorts_before(&e, &entries[i - 1]); i--)
++		entries[i] = entries[i - 1];
++	slot = &entries[i];
++	*slot = e;
++	entry_count++;
++	return;
++drop:
++	free_entry(&e);
++}
++
++static void scan_dir(struct blk_desc *desc, int part, const char *prefix)
++{
++	char dir[40], path[40 + 256];
++	struct fs_dir_stream *dirs;
++	struct fs_dirent *dent;
++	char *names = NULL, *name, *text, *p;
++	int found = 0;
++
++	snprintf(dir, sizeof(dir), "%sloader/entries", prefix);
++	if (mount(desc, part))
++		return;
++	dirs = fs_opendir(dir);
++	if (!dirs)
++		return;
++	/* files can't be read while the directory is open: names first */
++	while ((dent = fs_readdir(dirs))) {
++		size_t len = strlen(dent->name);
++
++		if (dent->type != FS_DT_REG || len <= 5 || len > 255 ||
++		    strcmp(dent->name + len - 5, ".conf"))
++			continue;
++		append(&names, dent->name, len);
++		found++;
++	}
++	fs_closedir(dirs);
++
++	printf("blsmenu: %s %d:%d %s: %d entry files\n", desc->bdev->name,
++	       desc->devnum, part, dir, found);
++
++	snprintf(path, sizeof(path), "%sgrub2/grubenv", prefix);
++	text = read_text(desc, part, path);
++	if (text) {
++		for (p = text; p; p = strchr(p, '\n')) {
++			size_t len;
++
++			if (*p == '\n')
++				p++;
++			len = strcspn(p, "\n");
++			if (!strncmp(p, "saved_entry=", 12) && !saved_entry)
++				saved_entry = strndup(p + 12, len - 12);
++			if (!strncmp(p, "kernelopts=", 11) && !kernelopts)
++				kernelopts = strndup(p + 11, len - 11);
++		}
++		free(text);
++	}
++
++	for (name = names; name && *name; name = p) {
++		p = strchr(name, ' ');
++		if (p)
++			*p++ = '\0';
++		snprintf(path, sizeof(path), "%s/%s", dir, name);
++		text = read_text(desc, part, path);
++		if (!text) {
++			printf("blsmenu:   %s: can't read it\n", name);
++			continue;
++		}
++		add_entry(desc, part, prefix, name, text);
++		free(text);
++	}
++	free(names);
++}
++
++static void set_menu_var(int n, const char *value)
++{
++	char name[16];
++
++	snprintf(name, sizeof(name), "bootmenu_%d", n);
++	env_set(name, value);
++}
++
++static int do_scan(int argc, char *const argv[])
++{
++	struct udevice *dev;
++	char buf[320];
++	int i, n, def = 0;
++
++	/*
++	 * with a controller named, only that one is started. "pci enum" would
++	 * start every controller, including ones the firmware left off.
++	 */
++	if (IS_ENABLED(CONFIG_PCI) && argc > 0) {
++		int ret = uclass_get_device_by_name(UCLASS_PCI, argv[0], &dev);
++
++		if (ret)
++			printf("blsmenu: pci controller %s: error %d\n",
++			       argv[0], ret);
++	}
++	if (IS_ENABLED(CONFIG_NVME))
++		nvme_scan_namespace();
++
++	for (i = 0; i < entry_count; i++)
++		free_entry(&entries[i]);
++	entry_count = 0;
++	free(saved_entry);
++	free(kernelopts);
++	saved_entry = NULL;
++	kernelopts = NULL;
++
++	uclass_foreach_dev_probe(UCLASS_BLK, dev) {
++		struct blk_desc *desc = dev_get_uclass_plat(dev);
++		struct disk_partition info;
++		int part, first = 1, last = 64;
++
++		if (desc->part_type == PART_TYPE_UNKNOWN)
++			first = last = 0;
++		for (part = first; part <= last; part++) {
++			if (part && part_get_info(desc, part, &info))
++				continue;
++			/* no filesystem we know: not an error, most aren't */
++			if (mount(desc, part))
++				continue;
++			fs_close();
++			for (i = 0; i < ARRAY_SIZE(prefixes); i++)
++				scan_dir(desc, part, prefixes[i]);
++		}
++	}
++
++	for (n = 0; n < entry_count; n++)
++		if (saved_entry && !strcmp(saved_entry, entries[n].id))
++			def = n;
++
++	for (n = 0; n < entry_count; n++) {
++		struct bls_entry *e = &entries[n];
++		char *p;
++
++		snprintf(buf, sizeof(buf), "%s", e->title ? e->title : e->id);
++		/* bootmenu splits title and command at the first '=' */
++		for (p = buf; *p; p++)
++			if (*p == '=')
++				*p = ':';
++		snprintf(p, sizeof(buf) - (p - buf),
++			 "=blsmenu boot %d; sleep 10; bootmenu", n);
++		set_menu_var(n, buf);
++		printf("blsmenu: %d%s %s  [%s] linux %s\n", n,
++		       def == n ? "*" : " ",
++		       e->title ? e->title : e->id, e->id, e->kernel);
++	}
++	/* the board's own menu lines follow the boot entries */
++	for (i = 0; i < MAX_EXTRA_ITEMS; i++) {
++		char name[20];
++
++		snprintf(name, sizeof(name), "blsmenu_item_%d", i);
++		if (!env_get(name))
++			break;
++		set_menu_var(n++, env_get(name));
++	}
++	/* clear what an earlier scan may have left behind */
++	for (i = n; i < MAX_ENTRIES + MAX_EXTRA_ITEMS; i++)
++		set_menu_var(i, NULL);
++
++	printf("blsmenu: %d entries, default %s%s\n", entry_count,
++	       saved_entry ? saved_entry : "not set in grubenv",
++	       saved_entry && entry_count && strcmp(saved_entry, entries[def].id) ?
++	       " (not among them, using the first)" : "");
++
++	env_set_ulong("bootmenu_default", def);
++	/* nothing to boot: wait for a choice instead of counting down */
++	env_set("bootmenu_delay", entry_count ? "10" : "-1");
++
++	return entry_count ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
++}
++
++static int alloc_buf(phys_size_t size, phys_addr_t *addr)
++{
++	*addr = 0;
++
++	return lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE);
++}
++
++/* unpacks whatever kernel file is at src into dst, returns the Image size */
++static long unpack_kernel(void *src, ulong size, void *dst)
++{
++	u8 *p = src;
++	const char *kind;
++	u32 off, len;
++	unsigned long out = KERNEL_BUF_SIZE;
++	struct abuf in, outbuf;
++	int ret;
++
++	if (size > 0x40 && !memcmp(p, "MZ\0\0zimg", 8)) {
++		off = get_unaligned_le32(p + 8);
++		len = get_unaligned_le32(p + 12);
++		kind = (const char *)p + 24;
++		if (off > size || len > size - off) {
++			printf("blsmenu: zboot payload is outside the file\n");
++			return -EINVAL;
++		}
++		printf("blsmenu: efi zboot image, %.8s payload of %u bytes at offset %u\n",
++		       kind, len, off);
++		if (!strncmp(kind, "gzip", 5)) {
++			ret = gunzip(dst, KERNEL_BUF_SIZE, p + off, &out);
++			if (ret) {
++				printf("blsmenu: gunzip failed: %d\n", ret);
++				return -EIO;
++			}
++			return out;
++		}
++		if (IS_ENABLED(CONFIG_ZSTD) && !strncmp(kind, "zstd", 4)) {
++			abuf_init_set(&in, p + off, len);
++			abuf_init_set(&outbuf, dst, KERNEL_BUF_SIZE);
++			ret = zstd_decompress(&in, &outbuf);
++			if (ret < 0) {
++				printf("blsmenu: zstd failed: %d\n", ret);
++				return -EIO;
++			}
++			return ret;
++		}
++		printf("blsmenu: unsupported kernel compression: %.8s\n", kind);
++		return -ENOTSUPP;
++	}
++	if (size > 2 && p[0] == 0x1f && p[1] == 0x8b) {
++		out = size;
++		ret = gunzip(dst, KERNEL_BUF_SIZE, p, &out);
++		if (ret) {
++			printf("blsmenu: gunzip failed: %d\n", ret);
++			return -EIO;
++		}
++		return out;
++	}
++	if (size > KERNEL_BUF_SIZE)
++		return -E2BIG;
++	memcpy(dst, src, size);
++
++	return size;
++}
++
++/* says whether [start, start + size) touches a /reserved-memory region */
++static int count_reserved_overlaps(const void *fdt, const char *what,
++				   u64 start, u64 size, int *regions)
++{
++	int parent = fdt_path_offset(fdt, "/reserved-memory");
++	int node, hits = 0;
++
++	*regions = 0;
++	if (parent < 0)
++		return 0;
++	fdt_for_each_subnode(node, fdt, parent) {
++		fdt_size_t rsize;
++		fdt_addr_t raddr = fdtdec_get_addr_size_auto_parent(fdt, parent,
++					node, "reg", 0, &rsize, false);
++
++		if (raddr == FDT_ADDR_T_NONE)
++			continue;
++		(*regions)++;
++		if (start < raddr + rsize && raddr < start + size) {
++			printf("blsmenu: %s overlaps reserved region %s\n",
++			       what, fdt_get_name(fdt, node, NULL));
++			hits++;
++		}
++	}
++
++	return hits;
++}
++
++static int do_boot(int n)
++{
++	phys_addr_t file_addr = 0, kernel_addr = 0, initrd_addr = 0;
++	phys_size_t file_len = 0, initrd_len = 0;
++	const char *append_args = env_get("blsmenu_append");
++	const char *extra_args = env_get("blsmenu_extra");
++	struct bls_entry *e;
++	char *path = NULL, *cmdline = NULL, *list = NULL, *name, *next;
++	u64 image_size, text_offset;
++	const void *fdt;
++	const char *fdt_from;
++	loff_t size, got;
++	long image_len;
++	char cmd[128];
++	int regions, hits, ret = CMD_RET_FAILURE;
++	void *kernel;
++
++	if (n < 0 || n >= entry_count) {
++		printf("blsmenu: no entry %d\n", n);
++		return CMD_RET_FAILURE;
++	}
++	e = &entries[n];
++	printf("\nblsmenu: booting entry %d: %s\n", n,
++	       e->title ? e->title : e->id);
++	printf("blsmenu: from %s %d:%d, %sloader/entries/%s.conf\n",
++	       e->desc->bdev->name, e->desc->devnum, e->part, e->prefix, e->id);
++
++	/* the kernel file */
++	path = path_join(e->prefix, e->kernel);
++	if (!path || mount(e->desc, e->part) || fs_size(path, &size) ||
++	    size <= 0) {
++		printf("blsmenu: can't find %s\n", e->kernel);
++		goto out;
++	}
++	file_len = size;
++	if (alloc_buf(file_len, &file_addr) ||
++	    alloc_buf(KERNEL_BUF_SIZE, &kernel_addr)) {
++		printf("blsmenu: no memory for the kernel\n");
++		goto out;
++	}
++	if (mount(e->desc, e->part) ||
++	    fs_read(path, file_addr, 0, size, &got) || got != size) {
++		printf("blsmenu: reading %s failed\n", e->kernel);
++		goto out;
++	}
++	printf("blsmenu: kernel file %s, %llu bytes, read to %llx\n", e->kernel,
++	       (u64)size, (u64)file_addr);
++
++	kernel = map_sysmem(kernel_addr, KERNEL_BUF_SIZE);
++	image_len = unpack_kernel(map_sysmem(file_addr, size), size, kernel);
++	if (image_len < 0x40)
++		goto out;
++	if (get_unaligned_le32(kernel + 56) != ARM64_MAGIC) {
++		printf("blsmenu: not an arm64 kernel image\n");
++		goto out;
++	}
++	text_offset = get_unaligned_le64(kernel + 8);
++	image_size = get_unaligned_le64(kernel + 16);
++	printf("blsmenu: arm64 Image, %ld bytes at %llx, text offset %llx, %llu bytes with bss, flags %llx\n",
++	       image_len, (u64)kernel_addr, text_offset, image_size,
++	       get_unaligned_le64(kernel + 24));
++	if (image_size > KERNEL_BUF_SIZE) {
++		printf("blsmenu: the kernel needs more room than %u MiB\n",
++		       KERNEL_BUF_SIZE / SZ_1M);
++		goto out;
++	}
++
++	/* the initrds, one after the other like grub does */
++	list = e->initrd ? strdup(e->initrd) : NULL;
++	for (name = list; name && *name; name = next) {
++		next = strchr(name, ' ');
++		if (next)
++			*next++ = '\0';
++		free(path);
++		path = path_join(e->prefix, name);
++		if (!path || mount(e->desc, e->part) || fs_size(path, &size)) {
++			printf("blsmenu: can't find %s\n", name);
++			goto out;
++		}
++		initrd_len += size;
++	}
++	free(list);
++	list = NULL;
++	if (initrd_len) {
++		phys_size_t at = 0;
++
++		if (alloc_buf(initrd_len, &initrd_addr)) {
++			printf("blsmenu: no memory for the initrd\n");
++			goto out;
++		}
++		list = strdup(e->initrd);
++		for (name = list; name && *name; name = next) {
++			next = strchr(name, ' ');
++			if (next)
++				*next++ = '\0';
++			free(path);
++			path = path_join(e->prefix, name);
++			if (!path || mount(e->desc, e->part) ||
++			    fs_read(path, initrd_addr + at, 0, 0, &got)) {
++				printf("blsmenu: reading %s failed\n", name);
++				goto out;
++			}
++			printf("blsmenu: initrd %s, %llu bytes at %llx\n", name,
++			       (u64)got, (u64)(initrd_addr + at));
++			at += got;
++		}
++		if (at != initrd_len) {
++			printf("blsmenu: the initrd changed size while reading\n");
++			goto out;
++		}
++	}
++
++	/* the entry's options, then what's wanted for this boot, then the board's */
++	append_words(&cmdline, e->options ? e->options : "");
++	if (extra_args)
++		append_words(&cmdline, extra_args);
++	if (append_args)
++		append_words(&cmdline, append_args);
++	env_set("bootargs", cmdline ? cmdline : "");
++	printf("blsmenu: cmdline: %s\n", cmdline ? cmdline : "");
++
++	/*
++	 * the devicetree: the one the firmware handed over, untouched by
++	 * anything u-boot did to its own copy. bootm works on a copy of it.
++	 */
++	fdt = env_get("blsmenu_fdt") ?
++	      map_sysmem(env_get_hex("blsmenu_fdt", 0), 0) : NULL;
++	fdt_from = "blsmenu_fdt";
++	if (!fdt && get_prev_bl_fdt_addr()) {
++		fdt = map_sysmem(get_prev_bl_fdt_addr(), 0);
++		fdt_from = "the firmware's, as handed over";
++	}
++	if (!fdt || fdt_check_header(fdt)) {
++		fdt = gd->fdt_blob;
++		fdt_from = "u-boot's own copy";
++	}
++	printf("blsmenu: devicetree: %s, at %p, %u bytes\n", fdt_from, fdt,
++	       fdt_totalsize(fdt));
++
++	hits = count_reserved_overlaps(fdt, "the kernel", kernel_addr,
++				       image_size, &regions);
++	if (initrd_len)
++		hits += count_reserved_overlaps(fdt, "the initrd", initrd_addr,
++						initrd_len, &regions);
++	printf("blsmenu: kernel %llx-%llx%s%s: %s the %d regions in /reserved-memory\n",
++	       (u64)kernel_addr, (u64)(kernel_addr + image_size),
++	       initrd_len ? ", initrd at " : "",
++	       initrd_len ? simple_xtoa(initrd_addr) : "",
++	       hits ? "OVERLAP with" : "clear of", regions);
++	if (hits) {
++		printf("blsmenu: not booting into reserved memory\n");
++		goto out;
++	}
++
++	/* booti claims the kernel's memory itself */
++	lmb_free(kernel_addr, KERNEL_BUF_SIZE, LMB_NONE);
++	lmb_free(file_addr, file_len, LMB_NONE);
++	file_addr = 0;
++
++	if (initrd_len)
++		snprintf(cmd, sizeof(cmd), "booti %llx %llx:%llx %llx",
++			 (u64)kernel_addr, (u64)initrd_addr, (u64)initrd_len,
++			 (u64)map_to_sysmem(fdt));
++	else
++		snprintf(cmd, sizeof(cmd), "booti %llx - %llx",
++			 (u64)kernel_addr, (u64)map_to_sysmem(fdt));
++	kernel_addr = 0;
++	printf("blsmenu: %s\n", cmd);
++	run_command(cmd, 0);
++	/* only reached if booti gave up */
++	printf("blsmenu: booti returned, the kernel was not started\n");
++out:
++	if (file_addr)
++		lmb_free(file_addr, file_len, LMB_NONE);
++	if (kernel_addr)
++		lmb_free(kernel_addr, KERNEL_BUF_SIZE, LMB_NONE);
++	if (initrd_addr)
++		lmb_free(initrd_addr, initrd_len, LMB_NONE);
++	free(path);
++	free(list);
++	free(cmdline);
++	/* back in the menu after a failure: no countdown into the same failure */
++	env_set("bootmenu_delay", "-1");
++	printf("blsmenu: boot failed, see above\n");
++
++	return ret;
++}
++
++static int do_blsmenu(struct cmd_tbl *cmdtp, int flag, int argc,
++		      char *const argv[])
++{
++	if (argc >= 2 && !strcmp(argv[1], "scan"))
++		return do_scan(argc - 2, argv + 2);
++	if (argc == 3 && !strcmp(argv[1], "boot"))
++		return do_boot(dectoul(argv[2], NULL));
++
++	return CMD_RET_USAGE;
++}
++
++U_BOOT_CMD(blsmenu, 3, 0, do_blsmenu,
++	   "boot menu from boot loader specification entries",
++	   "scan [pci controller]\n"
++	   "    - look for boot loader entries on every block device and set\n"
++	   "      up the bootmenu variables, followed by the menu lines in\n"
++	   "      blsmenu_item_0, blsmenu_item_1 and so on. with a pci controller's\n"
++	   "      device name, start only that controller first\n"
++	   "blsmenu boot <n>\n"
++	   "    - load entry <n> of the last scan and start it with booti.\n"
++	   "      blsmenu_extra is added to its options, then blsmenu_append");

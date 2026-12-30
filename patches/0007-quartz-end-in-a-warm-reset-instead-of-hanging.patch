@@ -1,0 +1,64 @@
+diff --git a/arch/arm/mach-snapdragon/quartz_log.c b/arch/arm/mach-snapdragon/quartz_log.c
+index 94d076cf..92845b59 100644
+--- a/arch/arm/mach-snapdragon/quartz_log.c
++++ b/arch/arm/mach-snapdragon/quartz_log.c
+@@ -12,6 +12,9 @@
+ 
+ #include <cpu_func.h>
+ #include <init.h>
++#include <sysreset.h>
++#include <linux/delay.h>
++#include <linux/psci.h>
+ #include <linux/libfdt.h>
+ #include <linux/types.h>
+ #include <stdio.h>
+@@ -191,6 +194,18 @@ static const char *const stage_names[] = {
+ 	[QS_PANIC] = "panic",
+ };
+ 
++/*
++ * where u-boot ends up when it can't go on. coreboot's console survives a
++ * warm reset but not the forced power-off a hung laptop needs, so leave what's
++ * on the panel up for a while and then restart the way "reboot=warm" does.
++ */
++__weak void quartz_end(void)
++{
++	puts("quartz: warm reset in 30 seconds, so this log can be read from linux\n");
++	mdelay(30000);
++	psci_sys_reset(SYSRESET_WARM);
++}
++
+ /* the trace variant paints a band on the panel for each stage */
+ __weak void quartz_stage_colour(unsigned int stage, unsigned int colour)
+ {
+diff --git a/arch/arm/mach-snapdragon/quartz_log.h b/arch/arm/mach-snapdragon/quartz_log.h
+index 3cd4b8eb..fe390aa7 100644
+--- a/arch/arm/mach-snapdragon/quartz_log.h
++++ b/arch/arm/mach-snapdragon/quartz_log.h
+@@ -28,5 +28,6 @@ void quartz_stage(unsigned int stage);
+ void quartz_stage_colour(unsigned int stage, unsigned int colour);
+ void quartz_log_puts(const char *s);
+ void quartz_log_putc(char c);
++void quartz_end(void);
+ 
+ #endif
+diff --git a/lib/hang.c b/lib/hang.c
+index f3c3c896..2b53a141 100644
+--- a/lib/hang.c
++++ b/lib/hang.c
+@@ -11,6 +11,7 @@
+ #include <hang.h>
+ #include <stdio.h>
+ #include <os.h>
++#include "../arch/arm/mach-snapdragon/quartz_log.h"
+ 
+ /**
+  * hang - stop processing by staying in an endless loop
+@@ -30,6 +31,7 @@ void hang(void)
+ 	bootstage_error(BOOTSTAGE_ID_NEED_RESET);
+ 	if (IS_ENABLED(CONFIG_SANDBOX))
+ 		os_exit(1);
++	quartz_end();
+ 	for (;;)
+ 		;
+ }

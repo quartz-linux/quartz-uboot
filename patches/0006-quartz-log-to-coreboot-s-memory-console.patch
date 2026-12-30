@@ -1,0 +1,541 @@
+diff --git a/arch/arm/lib/crt0_64.S b/arch/arm/lib/crt0_64.S
+index 3e7627aa..eb9e7e71 100644
+--- a/arch/arm/lib/crt0_64.S
++++ b/arch/arm/lib/crt0_64.S
+@@ -97,6 +97,10 @@ ENTRY(_main)
+ 	mov	x0, #0
+ 	bl	board_init_f
+ 
++	/* QS_BEFORE_RELOC: still on the old stack */
++	mov	x0, #7
++	bl	quartz_stage
++
+ #if !defined(CONFIG_XPL_BUILD)
+ /*
+  * Set up intermediate environment (new sp and gd) and call
+@@ -132,6 +136,9 @@ ENTRY(_main)
+ 	b	relocate_code
+ 
+ relocation_return:
++	/* QS_AFTER_RELOC */
++	mov	x0, #8
++	bl	quartz_stage
+ 
+ /*
+  * Set up final (full) environment
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 2360b7c6..80726dc4 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -3,6 +3,7 @@
+ # (C) Copyright 2015 Mateusz Kulikowski <mateusz.kulikowski@gmail.com>
+ 
+ obj-y += dram.o
++obj-y += quartz_log.o
+ obj-y += mem_map.o
+ 
+ ifeq ($(CONFIG_SPL_BUILD),y)
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index d1003153..f498ef6c 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -27,6 +27,7 @@
+ #include <time.h>
+ 
+ #include "qcom-priv.h"
++#include "quartz_log.h"
+ 
+ enum qcom_boot_source qcom_boot_source __section(".data") = 0;
+ enum qcom_memmap_source qcom_memmap_source __section(".data") = 0;
+@@ -90,6 +91,11 @@ int board_fdt_blob_setup(void **fdtp)
+ 	external_valid = external_fdt && !fdt_check_header(external_fdt);
+ 	internal_valid = !fdt_check_header(internal_fdt);
+ 
++	/* red: x0 was 0. orange: not a devicetree. green: fine */
++	quartz_stage_colour(QS_FDT_CHECKED, !external_fdt ? 0xff0000 : external_valid ? 0x00c000 : 0xff8000);
++	printf("qs03: devicetree from the firmware at %p, %s. built-in one %s\n", external_fdt,
++	       external_valid ? "valid" : "NOT valid", internal_valid ? "present" : "absent");
++
+ 	/*
+ 	 * There is no point returning an error here, U-Boot can't do anything useful in this situation.
+ 	 * Bail out while we can still print a useful error message.
+@@ -133,6 +139,8 @@ int board_fdt_blob_setup(void **fdtp)
+ 		ret = 0;
+ 	}
+ 
++	quartz_stage(QS_FDT_ACCEPTED);
++
+ #if CONFIG_IS_ENABLED(SYSRESET_PSCI)
+ 	qcom_psci_fixup(*fdtp);
+ #endif
+@@ -402,6 +410,8 @@ int board_late_init(void)
+ 	struct fdt_header *fdt_blob = (struct fdt_header *)gd->fdt_blob;
+ 	int ret;
+ 
++	quartz_stage(QS_LATE_INIT);
++
+ 	/* We need to be fairly conservative here as we support boards with just 1G of TOTAL RAM */
+ 	status |= !lmb_alloc(SZ_128M, &addr) ?
+ 		env_set_hex("loadaddr", addr) : 1;
+diff --git a/arch/arm/mach-snapdragon/dram.c b/arch/arm/mach-snapdragon/dram.c
+index 732e2bde..fe2c10c4 100644
+--- a/arch/arm/mach-snapdragon/dram.c
++++ b/arch/arm/mach-snapdragon/dram.c
+@@ -14,6 +14,7 @@
+ 
+ #include "qcom-priv.h"
+ #include "rampart.h"
++#include "quartz_log.h"
+ 
+ static struct {
+ 	phys_addr_t start;
+@@ -22,6 +23,7 @@ static struct {
+ 
+ int dram_init(void)
+ {
++	quartz_stage(QS_DRAM_INIT);
+ 	/*
+ 	 * gd->ram_base / ram_size have been setup already
+ 	 * in qcom_parse_memory().
+@@ -62,6 +64,7 @@ static void qcom_configure_dram(void)
+ int dram_init_banksize(void)
+ {
+ 	qcom_configure_dram();
++	quartz_stage(QS_DRAM_BANKS);
+ 
+ 	return 0;
+ }
+diff --git a/arch/arm/mach-snapdragon/mem_map.c b/arch/arm/mach-snapdragon/mem_map.c
+index 8057c759..b03ed892 100644
+--- a/arch/arm/mach-snapdragon/mem_map.c
++++ b/arch/arm/mach-snapdragon/mem_map.c
+@@ -21,6 +21,7 @@
+ #include <time.h>
+ 
+ #include "qcom-priv.h"
++#include "quartz_log.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -275,6 +276,8 @@ void enable_caches(void)
+ 	u64 pt_size;
+ 	ulong carveout_start;
+ 
++	quartz_stage(QS_MMU_BEFORE);
++
+ 	gd->arch.tlb_fillptr = tlb_addr;
+ 
+ 	build_mem_map();
+@@ -308,4 +311,5 @@ void enable_caches(void)
+ 		debug("carveout time: %lums\n", get_timer(carveout_start));
+ 	}
+ 	dcache_enable();
++	quartz_stage(QS_MMU_ON);
+ }
+diff --git a/arch/arm/mach-snapdragon/quartz_log.c b/arch/arm/mach-snapdragon/quartz_log.c
+new file mode 100644
+index 00000000..94d076cf
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/quartz_log.c
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * console output for a board with no serial port: append everything u-boot
++ * prints to coreboot's in-memory console. that buffer survives a reset, so the
++ * next boot can read how far this one got (/sys/firmware/log in linux).
++ *
++ * the buffer is found through the coreboot table, whose address depthcharge
++ * puts in the devicetree at /firmware/coreboot. tf-a (bl31) logs to the same
++ * buffer and reads the shared cursor for every character, so the two don't
++ * overwrite each other as long as this side does the same.
++ */
++
++#include <cpu_func.h>
++#include <init.h>
++#include <linux/libfdt.h>
++#include <linux/types.h>
++#include <stdio.h>
++#include <version_string.h>
++#include <linux/string.h>
++#include <linux/kernel.h>
++#include <asm/sections.h>
++
++#include "quartz_log.h"
++
++/* coreboot: src/lib/cbmem_console.c */
++struct cbmem_console {
++	u32 size;
++	u32 cursor;
++	u8 body[];
++};
++
++#define CBMC_CURSOR_MASK	((1 << 28) - 1)
++#define CBMC_OVERFLOW		(1UL << 31)
++
++/* coreboot: src/commonlib/include/commonlib/coreboot_tables.h */
++struct lb_header {
++	u8 signature[4];
++	u32 header_bytes;
++	u32 header_checksum;
++	u32 table_bytes;
++	u32 table_checksum;
++	u32 table_entries;
++};
++
++struct lb_record {
++	u32 tag;
++	u32 size;
++};
++
++#define LB_TAG_CBMEM_CONSOLE	0x17
++
++/* in .data on purpose: these are set before relocation, when bss isn't usable */
++static struct cbmem_console *cbmc __section(".data");
++static int cbmc_state __section(".data");	/* 0 not looked for, 1 found, -1 none */
++
++static void cbmc_find(void)
++{
++	const void *fdt = (const void *)get_prev_bl_fdt_addr();
++	const struct lb_header *hdr;
++	const struct lb_record *rec;
++	const fdt32_t *reg;
++	struct cbmem_console *c;
++	int node, len;
++	u32 i;
++
++	cbmc_state = -1;
++
++	/*
++	 * this runs on the first print, long before the mmu is on, so the
++	 * devicetree is still where depthcharge left it
++	 */
++	if (!fdt || fdt_check_header(fdt))
++		return;
++	node = fdt_path_offset(fdt, "/firmware/coreboot");
++	if (node < 0)
++		return;
++	reg = fdt_getprop(fdt, node, "reg", &len);
++	if (!reg || len < 4 * sizeof(*reg))
++		return;
++
++	hdr = (const void *)(((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1]));
++	if (!hdr || memcmp(hdr->signature, "LBIO", 4))
++		return;
++
++	rec = (const void *)hdr + hdr->header_bytes;
++	for (i = 0; i < hdr->table_entries; i++) {
++		if (rec->size < sizeof(*rec))
++			return;
++		if (rec->tag == LB_TAG_CBMEM_CONSOLE) {
++			memcpy(&c, rec + 1, sizeof(c));
++			if (!c || !c->size || c->size > CBMC_CURSOR_MASK)
++				return;
++			cbmc = c;
++			cbmc_state = 1;
++			return;
++		}
++		rec = (const void *)rec + rec->size;
++	}
++}
++
++static void cbmc_put(char ch)
++{
++	u32 cursor = cbmc->cursor;
++	u32 flags = cursor & ~CBMC_CURSOR_MASK;
++	u32 pos = cursor & CBMC_CURSOR_MASK;
++
++	if (pos >= cbmc->size)
++		pos = 0;
++	cbmc->body[pos++] = ch;
++	if (pos >= cbmc->size) {
++		pos = 0;
++		flags |= CBMC_OVERFLOW;
++	}
++	cbmc->cursor = flags | pos;
++}
++
++/* with the cache on, text that only sits in the cache is lost in a reset */
++static void cbmc_flush(u32 from)
++{
++	unsigned long base = (unsigned long)cbmc;
++	u32 to = cbmc->cursor & CBMC_CURSOR_MASK;
++
++	if (!dcache_status())
++		return;
++
++	flush_dcache_range(base & ~63UL, base + 64);
++	if (to < from) {
++		/* wrapped */
++		from = 0;
++		to = cbmc->size;
++	}
++	flush_dcache_range((base + sizeof(*cbmc) + from) & ~63UL,
++			   (base + sizeof(*cbmc) + to + 63) & ~63UL);
++}
++
++static bool cbmc_ready(void)
++{
++	if (!cbmc_state) {
++		cbmc_find();
++		if (cbmc_state == 1) {
++			quartz_log_puts("\n*** u-boot on quartz: ");
++			quartz_log_puts(version_string);
++			quartz_log_puts(" ***\n");
++		}
++	}
++
++	return cbmc_state == 1;
++}
++
++void quartz_log_putc(char c)
++{
++	u32 from;
++
++	if (!cbmc_ready())
++		return;
++	from = cbmc->cursor & CBMC_CURSOR_MASK;
++	cbmc_put(c);
++	cbmc_flush(from);
++}
++
++void quartz_log_puts(const char *s)
++{
++	u32 from;
++
++	if (!cbmc_ready())
++		return;
++	from = cbmc->cursor & CBMC_CURSOR_MASK;
++	while (*s)
++		cbmc_put(*s++);
++	cbmc_flush(from);
++}
++
++static const char *const stage_names[] = {
++	[QS_BOARD_INIT_F] = "board_init_f entered",
++	[QS_FDT_CHECKED] = "devicetree pointer from the firmware checked",
++	[QS_FDT_ACCEPTED] = "devicetree accepted, memory layout read",
++	[QS_DRAM_INIT] = "dram_init",
++	[QS_DRAM_BANKS] = "memory banks set",
++	[QS_BEFORE_RELOC] = "board_init_f done, relocating",
++	[QS_AFTER_RELOC] = "relocated",
++	[QS_BOARD_INIT_R] = "board_init_r entered",
++	[QS_MMU_BEFORE] = "building page tables",
++	[QS_MMU_ON] = "mmu and caches on",
++	[QS_DM_SCANNED] = "driver model scanned",
++	[QS_FB_PROBE] = "simple-framebuffer probe",
++	[QS_FB_OK] = "simple-framebuffer ok",
++	[QS_CONSOLE] = "console up, banner next",
++	[QS_LATE_INIT] = "board_late_init",
++	[QS_MAIN_LOOP] = "main loop, autoboot countdown next",
++	[QS_RESET] = "reset requested",
++	[QS_PANIC] = "panic",
++};
++
++/* the trace variant paints a band on the panel for each stage */
++__weak void quartz_stage_colour(unsigned int stage, unsigned int colour)
++{
++}
++
++void quartz_stage(unsigned int stage)
++{
++	/* bright and easy to tell apart in a photo. README.md lists them. */
++	static const unsigned int colours[] = {
++		0xffffff, 0xffff00, 0x00ffff, 0x00c000, 0xff00ff, 0x0080ff,
++		0xffffff, 0xffff00, 0x00ffff, 0x00c000, 0xff00ff, 0x0080ff,
++		0xffffff, 0xffff00, 0x00ffff, 0x00c000, 0xff00ff, 0x0080ff,
++		0xff8000, 0xff0000,
++	};
++	char line[8] = "qs00: ";
++
++	line[2] = '0' + stage / 10;
++	line[3] = '0' + stage % 10;
++	quartz_log_puts(line);
++	quartz_log_puts(stage < ARRAY_SIZE(stage_names) && stage_names[stage] ?
++			stage_names[stage] : "?");
++	quartz_log_puts("\n");
++
++	if (stage < ARRAY_SIZE(colours))
++		quartz_stage_colour(stage, colours[stage]);
++}
+diff --git a/arch/arm/mach-snapdragon/quartz_log.h b/arch/arm/mach-snapdragon/quartz_log.h
+new file mode 100644
+index 00000000..3cd4b8eb
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/quartz_log.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __QUARTZ_LOG_H
++#define __QUARTZ_LOG_H
++
++/* boot stages, in the order they happen. README.md has the same table. */
++enum quartz_stage {
++	QS_BOARD_INIT_F = 2,	/* first c code */
++	QS_FDT_CHECKED,		/* the devicetree pointer from x0 was looked at */
++	QS_FDT_ACCEPTED,	/* ...and taken, memory layout read from it */
++	QS_DRAM_INIT,
++	QS_DRAM_BANKS,
++	QS_BEFORE_RELOC,	/* board_init_f finished */
++	QS_AFTER_RELOC,		/* running at the top of ram */
++	QS_BOARD_INIT_R,
++	QS_MMU_BEFORE,
++	QS_MMU_ON,
++	QS_DM_SCANNED,
++	QS_FB_PROBE,
++	QS_FB_OK,
++	QS_CONSOLE,		/* the banner is printed next */
++	QS_LATE_INIT,
++	QS_MAIN_LOOP,		/* the autoboot countdown is next */
++	QS_RESET,
++	QS_PANIC,
++};
++
++void quartz_stage(unsigned int stage);
++void quartz_stage_colour(unsigned int stage, unsigned int colour);
++void quartz_log_puts(const char *s);
++void quartz_log_putc(char c);
++
++#endif
+diff --git a/common/board_f.c b/common/board_f.c
+index 2f26b464..465e1ee9 100644
+--- a/common/board_f.c
++++ b/common/board_f.c
+@@ -52,6 +52,7 @@
+ #include <linux/errno.h>
+ #include <linux/log2.h>
+ #include <linux/sizes.h>
++#include "../arch/arm/mach-snapdragon/quartz_log.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -1094,6 +1095,7 @@ void board_init_f(ulong boot_flags)
+ 	gd->flags = boot_flags;
+ 	gd->flags &= ~GD_FLG_HAVE_CONSOLE;
+ 	gd->boardf = &boardf;
++	quartz_stage(QS_BOARD_INIT_F);
+ 
+ 	initcall_run_f();
+ 
+diff --git a/common/board_r.c b/common/board_r.c
+index a397e209..db5f1ad8 100644
+--- a/common/board_r.c
++++ b/common/board_r.c
+@@ -65,6 +65,7 @@
+ #include <wdt.h>
+ #include <asm-generic/gpio.h>
+ #include <relocate.h>
++#include "../arch/arm/mach-snapdragon/quartz_log.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -294,6 +295,8 @@ static int initr_dm_devices(void)
+ 			return ret;
+ 	}
+ 
++	quartz_stage(QS_DM_SCANNED);
++
+ 	return 0;
+ }
+ 
+@@ -571,6 +574,8 @@ static int run_main_loop(void)
+ {
+ 	int ret;
+ 
++	quartz_stage(QS_MAIN_LOOP);
++
+ #ifdef CONFIG_SANDBOX
+ 	sandbox_main_loop_init();
+ #endif
+@@ -778,6 +783,7 @@ static void initcall_run_r(void)
+ 
+ void board_init_r(gd_t *new_gd, ulong dest_addr)
+ {
++	quartz_stage(QS_BOARD_INIT_R);
+ 	/*
+ 	 * The pre-relocation drivers may be using memory that has now gone
+ 	 * away. Mark serial as unavailable - this will fall back to the debug
+diff --git a/common/console.c b/common/console.c
+index 54d12494..e6abc372 100644
+--- a/common/console.c
++++ b/common/console.c
+@@ -24,6 +24,7 @@
+ #include <watchdog.h>
+ #include <asm/global_data.h>
+ #include <linux/delay.h>
++#include "../arch/arm/mach-snapdragon/quartz_log.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -722,6 +723,8 @@ void putc(const char c)
+ 	if (!gd)
+ 		return;
+ 
++	quartz_log_putc(c);
++
+ 	console_record_putc(c);
+ 
+ 	/* sandbox can send characters to stdout before it has a console */
+@@ -763,6 +766,8 @@ void puts(const char *s)
+ 	if (!gd)
+ 		return;
+ 
++	quartz_log_puts(s);
++
+ 	console_record_puts(s);
+ 
+ 	/* sandbox can send characters to stdout before it has a console */
+@@ -1019,6 +1024,7 @@ static bool console_update_silent(void)
+ 
+ int console_announce_r(void)
+ {
++	quartz_stage(QS_CONSOLE);
+ #if !CONFIG_IS_ENABLED(PRE_CONSOLE_BUFFER)
+ 	char buf[DISPLAY_OPTIONS_BANNER_LENGTH];
+ 
+diff --git a/drivers/video/simplefb.c b/drivers/video/simplefb.c
+index ba08fc04..106d6b9e 100644
+--- a/drivers/video/simplefb.c
++++ b/drivers/video/simplefb.c
+@@ -11,6 +11,7 @@
+ #include <asm/global_data.h>
+ #include <asm/system.h>
+ #include <linux/sizes.h>
++#include "../../arch/arm/mach-snapdragon/quartz_log.h"
+ 
+ static int simple_video_probe(struct udevice *dev)
+ {
+@@ -24,6 +25,8 @@ static int simple_video_probe(struct udevice *dev)
+ 	u32 width, height, stride, rot = 0;
+ 	struct ofnode_phandle_args args;
+ 
++	quartz_stage(QS_FB_PROBE);
++
+ 	ret = dev_read_phandle_with_args(dev, "memory-region", NULL, 0, 0, &args);
+ 	if (ret)
+ 		base = dev_read_addr_size(dev, &size);
+@@ -99,6 +102,8 @@ static int simple_video_probe(struct udevice *dev)
+ 		return -EINVAL;
+ 	}
+ 
++	quartz_stage(QS_FB_OK);
++
+ 	return 0;
+ }
+ 
+diff --git a/lib/panic.c b/lib/panic.c
+index 0f578b5b..5943dd64 100644
+--- a/lib/panic.c
++++ b/lib/panic.c
+@@ -15,11 +15,13 @@
+ #endif
+ #include <linux/delay.h>
+ #include <stdio.h>
++#include "../arch/arm/mach-snapdragon/quartz_log.h"
+ 
+ static void panic_finish(void) __attribute__ ((noreturn));
+ 
+ static void panic_finish(void)
+ {
++	quartz_stage(QS_PANIC);
+ 	putc('\n');
+ #if defined(CONFIG_PANIC_HANG)
+ 	hang();

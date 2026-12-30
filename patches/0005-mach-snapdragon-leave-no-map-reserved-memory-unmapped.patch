@@ -1,0 +1,142 @@
+diff --git a/arch/arm/mach-snapdragon/mem_map.c b/arch/arm/mach-snapdragon/mem_map.c
+index f3d2308b..8057c759 100644
+--- a/arch/arm/mach-snapdragon/mem_map.c
++++ b/arch/arm/mach-snapdragon/mem_map.c
+@@ -24,13 +24,87 @@
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+-static struct mm_region rbx_mem_map[CONFIG_NR_DRAM_BANKS + 2] = { { 0 } };
++/* one device entry, the ram banks cut into pieces by the holes below, and the terminator */
++#define N_HOLES		64
++#define MEM_MAP_ENTRIES	(CONFIG_NR_DRAM_BANKS + N_HOLES + 2)
++
++static struct mm_region rbx_mem_map[MEM_MAP_ENTRIES] = { { 0 } };
+ 
+ struct mm_region *mem_map = rbx_mem_map;
+ 
++struct mem_hole {
++	u64 start;
++	u64 end;
++};
++
++/*
++ * Collect every no-map region under /reserved-memory, sorted by address.
++ *
++ * A bootloader like depthcharge passes one /memory range that spans the
++ * firmware's own memory (TF-A, the secure world, remoteproc carveouts) and only
++ * describes those as no-map reserved regions. If they end up in the page
++ * tables as ordinary cacheable RAM, a stray or speculative read of secure
++ * memory raises a NoC error in the secure world, which resets the board.
++ * So they must never be mapped. The few regions drivers do read (SMEM,
++ * cmd-db, the framebuffer) are mapped by those drivers with mmu_map_region().
++ */
++static int collect_holes(struct mem_hole *holes)
++{
++	const void *fdt = gd->fdt_blob;
++	int parent, node, n = 0, i;
++
++	parent = fdt_path_offset(fdt, "/reserved-memory");
++	if (parent < 0)
++		return 0;
++
++	fdt_for_each_subnode(node, fdt, parent) {
++		const fdt32_t *reg;
++		struct mem_hole hole;
++		int len;
++
++		if (!fdt_getprop(fdt, node, "no-map", NULL))
++			continue;
++		/* all Qualcomm devicetrees use two address and two size cells here */
++		reg = fdt_getprop(fdt, node, "reg", &len);
++		if (!reg || len < 4 * sizeof(*reg))
++			continue;
++		if (n == N_HOLES) {
++			log_err("Too many reserved regions!\n");
++			break;
++		}
++
++		hole.start = ((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1]);
++		hole.end = hole.start + (((u64)fdt32_to_cpu(reg[2]) << 32) | fdt32_to_cpu(reg[3]));
++		hole.start = ALIGN_DOWN(hole.start, SZ_4K);
++		hole.end = ALIGN(hole.end, SZ_4K);
++
++		/* insertion sort, there are only a few dozen */
++		for (i = n; i > 0 && holes[i - 1].start > hole.start; i--)
++			holes[i] = holes[i - 1];
++		holes[i] = hole;
++		n++;
++	}
++
++	return n;
++}
++
++static int add_ram(int i, u64 start, u64 end)
++{
++	if (start >= end || i >= ARRAY_SIZE(rbx_mem_map) - 1)
++		return i;
++
++	mem_map[i].phys = start;
++	mem_map[i].virt = start;
++	mem_map[i].size = end - start;
++	mem_map[i].attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) | PTE_BLOCK_INNER_SHARE;
++
++	return i + 1;
++}
++
+ static void build_mem_map(void)
+ {
+-	int i, j;
++	static struct mem_hole holes[N_HOLES];
++	int i, j, h, n_holes;
+ 
+ 	/*
+ 	 * Ensure the peripheral block is sized to correctly cover the address range
+@@ -46,28 +120,35 @@ static void build_mem_map(void)
+ 			 PTE_BLOCK_NON_SHARE |
+ 			 PTE_BLOCK_PXN | PTE_BLOCK_UXN;
+ 
+-	for (i = 1, j = 0; i < ARRAY_SIZE(rbx_mem_map) - 1 && gd->dram[j].size; i++, j++) {
+-		mem_map[i].phys = gd->dram[j].start;
+-		mem_map[i].virt = mem_map[i].phys;
+-		mem_map[i].size = gd->dram[j].size;
+-		mem_map[i].attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) | \
+-				   PTE_BLOCK_INNER_SHARE;
++	n_holes = collect_holes(holes);
++
++	/* each bank, minus the holes. the holes are sorted and may overlap. */
++	for (i = 1, j = 0; j < CONFIG_NR_DRAM_BANKS && gd->dram[j].size; j++) {
++		u64 cur = gd->dram[j].start;
++		u64 end = cur + gd->dram[j].size;
++
++		for (h = 0; h < n_holes && cur < end; h++) {
++			if (holes[h].end <= cur || holes[h].start >= end)
++				continue;
++			i = add_ram(i, cur, holes[h].start);
++			cur = max(cur, holes[h].end);
++		}
++		i = add_ram(i, cur, end);
+ 	}
+ 
+ 	mem_map[i].phys = UINT64_MAX;
+ 	mem_map[i].size = 0;
+ 
+-#ifdef DEBUG
+-	debug("Configured memory map:\n");
++	printf("QCOM: memory map, %d reserved regions left out:\n", n_holes);
+ 	for (i = 0; mem_map[i].size; i++)
+-		debug("  0x%016llx - 0x%016llx: entry %d\n",
+-		      mem_map[i].phys, mem_map[i].phys + mem_map[i].size, i);
+-#endif
++		printf("  0x%010llx - 0x%010llx %s\n", mem_map[i].phys,
++		       mem_map[i].phys + mem_map[i].size, i ? "ram" : "devices");
+ }
+ 
+ u64 get_page_table_size(void)
+ {
+-	return SZ_1M;
++	/* the holes need last-level tables around them, and there are two sets */
++	return SZ_2M;
+ }
+ 
+ struct mem_resource_attrs {

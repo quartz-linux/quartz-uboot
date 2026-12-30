@@ -1,0 +1,235 @@
+after the second run on the laptop: the firmware's devicetree, double entries
+
+the menu came up and an entry was chosen, then u-boot took a translation
+fault reading the firmware's devicetree at 0xda800000. depthcharge puts it
+inside a region its own devicetree marks no-map (ta@d8600000), and no-map
+regions are left out of the page tables.
+
+- mach-snapdragon: copy the previous bootloader's devicetree into bss
+  before the mmu goes on, and hand out the copy.
+- blsmenu: the devicetree comes from the board's copy. addresses are
+  checked against the memory map before they're read (blsmenu_fdt, the
+  firmware's devicetree, the buffers lmb hands out), so a bad one is a
+  message and a return to the menu.
+- blsmenu: one entries directory per filesystem. a /boot partition with a
+  "boot" link to itself listed every entry twice.
+
+diff --git a/arch/arm/mach-snapdragon/mem_map.c b/arch/arm/mach-snapdragon/mem_map.c
+index b03ed892..47120d33 100644
+--- a/arch/arm/mach-snapdragon/mem_map.c
++++ b/arch/arm/mach-snapdragon/mem_map.c
+@@ -15,6 +15,7 @@
+ #include <asm-generic/unaligned.h>
+ #include <cpu_func.h>
+ #include <fdt_support.h>
++#include <init.h>
+ #include <linux/errno.h>
+ #include <linux/sizes.h>
+ #include <sort.h>
+@@ -269,6 +270,53 @@ static void configure_reserved_memory(void)
+ /* This function open-codes setup_all_pgtables() so that we can
+  * insert additional mappings *before* turning on the MMU.
+  */
++/*
++ * the previous bootloader's devicetree, untouched, for handing on to an os.
++ *
++ * it has to be copied while the mmu is still off: depthcharge on quartz puts
++ * it at 0xda800000, inside a region its own devicetree marks no-map
++ * (ta@d8600000), so it's not in the page tables below. reading it there later
++ * is a translation fault. the copy sits in u-boot's bss, which is ordinary
++ * ram that lmb already keeps everything else out of.
++ */
++static u8 prev_bl_fdt_copy[SZ_1M] __aligned(8);
++static u32 prev_bl_fdt_size;
++
++static void save_prev_bl_fdt(void)
++{
++	const void *fdt = (const void *)get_prev_bl_fdt_addr();
++
++	if (!fdt || fdt_check_header(fdt))
++		return;
++	if (fdt_totalsize(fdt) > sizeof(prev_bl_fdt_copy)) {
++		printf("QCOM: the firmware's devicetree is %u bytes, too big to keep a copy\n",
++		       fdt_totalsize(fdt));
++		return;
++	}
++	memcpy(prev_bl_fdt_copy, fdt, fdt_totalsize(fdt));
++	prev_bl_fdt_size = fdt_totalsize(fdt);
++	printf("QCOM: kept a copy of the firmware's devicetree (%u bytes from %p) at %p\n",
++	       prev_bl_fdt_size, fdt, prev_bl_fdt_copy);
++}
++
++const void *board_prev_bl_fdt(void)
++{
++	return prev_bl_fdt_size ? prev_bl_fdt_copy : NULL;
++}
++
++/* true if u-boot can touch all of this range: it's in the page tables as ram */
++bool board_addr_is_ram(phys_addr_t addr, phys_size_t size)
++{
++	int i;
++
++	for (i = 1; mem_map[i].size; i++)
++		if (addr >= mem_map[i].phys &&
++		    addr + size <= mem_map[i].phys + mem_map[i].size)
++			return true;
++
++	return false;
++}
++
+ void enable_caches(void)
+ {
+ 	u64 tlb_addr = gd->arch.tlb_addr;
+@@ -280,6 +328,7 @@ void enable_caches(void)
+ 
+ 	gd->arch.tlb_fillptr = tlb_addr;
+ 
++	save_prev_bl_fdt();
+ 	build_mem_map();
+ 
+ 	icache_enable();
+diff --git a/cmd/blsmenu.c b/cmd/blsmenu.c
+index dcaf8bf7..c668f52f 100644
+--- a/cmd/blsmenu.c
++++ b/cmd/blsmenu.c
+@@ -68,6 +68,23 @@ static int seen_disks, seen_filesystems, seen_files;
+  * directory, and /boot inside fedora's btrfs root subvolume */
+ static const char *const prefixes[] = { "/", "/boot/", "/root/boot/" };
+ 
++/*
++ * the devicetree the previous bootloader handed over, somewhere u-boot can
++ * read it. a board whose firmware leaves it outside mapped memory keeps a
++ * copy and returns that.
++ */
++__weak const void *board_prev_bl_fdt(void)
++{
++	return get_prev_bl_fdt_addr() ?
++	       map_sysmem(get_prev_bl_fdt_addr(), 0) : NULL;
++}
++
++/* a board that leaves parts of its memory unmapped says which here */
++__weak bool board_addr_is_ram(phys_addr_t addr, phys_size_t size)
++{
++	return true;
++}
++
+ /* most fs calls close the filesystem again, so this comes before each one */
+ static int mount(struct blk_desc *desc, int part)
+ {
+@@ -279,7 +296,7 @@ drop:
+ 	free_entry(&e);
+ }
+ 
+-static void scan_dir(struct blk_desc *desc, int part, const char *prefix)
++static int scan_dir(struct blk_desc *desc, int part, const char *prefix)
+ {
+ 	char dir[40], path[40 + 256];
+ 	struct fs_dir_stream *dirs;
+@@ -289,10 +306,10 @@ static void scan_dir(struct blk_desc *desc, int part, const char *prefix)
+ 
+ 	snprintf(dir, sizeof(dir), "%sloader/entries", prefix);
+ 	if (mount(desc, part))
+-		return;
++		return 0;
+ 	dirs = fs_opendir(dir);
+ 	if (!dirs)
+-		return;
++		return 0;
+ 	/* files can't be read while the directory is open: names first */
+ 	while ((dent = fs_readdir(dirs))) {
+ 		size_t len = strlen(dent->name);
+@@ -340,6 +357,8 @@ static void scan_dir(struct blk_desc *desc, int part, const char *prefix)
+ 		free(text);
+ 	}
+ 	free(names);
++
++	return found;
+ }
+ 
+ static void set_menu_var(int n, const char *value)
+@@ -400,8 +419,14 @@ static int do_scan(int argc, char *const argv[])
+ 				continue;
+ 			fs_close();
+ 			seen_filesystems++;
++			/*
++			 * the first place that has entries is the one. a /boot
++			 * partition usually has a "boot" link to itself, and
++			 * the same files would turn up again under /boot/.
++			 */
+ 			for (i = 0; i < ARRAY_SIZE(prefixes); i++)
+-				scan_dir(desc, part, prefixes[i]);
++				if (scan_dir(desc, part, prefixes[i]) > 0)
++					break;
+ 		}
+ 	}
+ 
+@@ -492,9 +517,22 @@ static int do_scan(int argc, char *const argv[])
+ 
+ static int alloc_buf(phys_size_t size, phys_addr_t *addr)
+ {
++	int ret;
++
+ 	*addr = 0;
++	ret = lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE);
++	if (ret)
++		return ret;
++	/* lmb shouldn't hand out memory that isn't mapped. make sure. */
++	if (!board_addr_is_ram(*addr, size)) {
++		printf("blsmenu: lmb gave %llx bytes at %llx, which u-boot can't touch\n",
++		       (u64)size, (u64)*addr);
++		lmb_free(*addr, size, LMB_NONE);
++		*addr = 0;
++		return -EFAULT;
++	}
+ 
+-	return lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE);
++	return 0;
+ }
+ 
+ /* unpacks whatever kernel file is at src into dst, returns the Image size */
+@@ -707,14 +745,39 @@ static int do_boot(int n)
+ 	 * the devicetree: the one the firmware handed over, untouched by
+ 	 * anything u-boot did to its own copy. bootm works on a copy of it.
+ 	 */
+-	fdt = env_get("blsmenu_fdt") ?
+-	      map_sysmem(env_get_hex("blsmenu_fdt", 0), 0) : NULL;
+-	fdt_from = "blsmenu_fdt";
+-	if (!fdt && get_prev_bl_fdt_addr()) {
+-		fdt = map_sysmem(get_prev_bl_fdt_addr(), 0);
++	/*
++	 * every address here is checked before it's read: one that isn't
++	 * mapped is a synchronous abort and the end of the session
++	 */
++	fdt = NULL;
++	if (env_get("blsmenu_fdt")) {
++		ulong addr = env_get_hex("blsmenu_fdt", 0);
++
++		fdt_from = "blsmenu_fdt";
++		if (!board_addr_is_ram(addr, sizeof(struct fdt_header)))
++			printf("blsmenu: blsmenu_fdt=%lx is not in memory u-boot can read, ignored\n",
++			       addr);
++		else if (fdt_check_header(map_sysmem(addr, 0)) ||
++			 !board_addr_is_ram(addr, fdt_totalsize(map_sysmem(addr, 0))))
++			printf("blsmenu: no usable devicetree at blsmenu_fdt=%lx, ignored\n",
++			       addr);
++		else
++			fdt = map_sysmem(addr, 0);
++	}
++	if (!fdt) {
++		fdt = board_prev_bl_fdt();
+ 		fdt_from = "the firmware's, as handed over";
++		if (fdt && (!board_addr_is_ram(map_to_sysmem(fdt),
++					       sizeof(struct fdt_header)) ||
++			    fdt_check_header(fdt) ||
++			    !board_addr_is_ram(map_to_sysmem(fdt),
++					       fdt_totalsize(fdt)))) {
++			printf("blsmenu: the firmware's devicetree at %p can't be read or isn't one\n",
++			       fdt);
++			fdt = NULL;
++		}
+ 	}
+-	if (!fdt || fdt_check_header(fdt)) {
++	if (!fdt) {
+ 		fdt = gd->fdt_blob;
+ 		fdt_from = "u-boot's own copy";
+ 	}

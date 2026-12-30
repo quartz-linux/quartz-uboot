@@ -1,0 +1,20 @@
+diff --git a/drivers/phy/qcom/phy-qcom-snps-eusb2.c b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+index 28502c46..5021bac6 100644
+--- a/drivers/phy/qcom/phy-qcom-snps-eusb2.c
++++ b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+@@ -303,10 +303,11 @@ static int qcom_snps_eusb2_phy_power_on(struct phy *phy)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = qcom_snps_eusb2_usb_init(phy);
+-	if (ret)
+-		return ret;
+-
++	/*
++	 * coreboot already programmed this phy and its repeater, and depthcharge
++	 * only stops the controller. keep that setup: a power-on reset here
++	 * would need the repeater driver u-boot doesn't have.
++	 */
+ 	return 0;
+ }
+ 

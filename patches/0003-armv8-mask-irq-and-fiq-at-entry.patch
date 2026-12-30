@@ -1,0 +1,16 @@
+diff --git a/arch/arm/cpu/armv8/start.S b/arch/arm/cpu/armv8/start.S
+index 40c342e9..852faf8a 100644
+--- a/arch/arm/cpu/armv8/start.S
++++ b/arch/arm/cpu/armv8/start.S
+@@ -53,6 +53,11 @@ _bss_end_ofs:
+ 	.quad	__bss_end - _start
+ 
+ reset:
++	/*
++	 * depthcharge jumps here with irq and fiq unmasked and its own vectors
++	 * still installed. nothing below expects an interrupt.
++	 */
++	msr	daifset, #0x3
+ 	/* Allow the board to save important registers */
+ 	b	save_boot_params
+ .globl	save_boot_params_ret

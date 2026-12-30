@@ -1,0 +1,11 @@
+U-Boot build and patches for the Quartz board (HP Googlebook 14)
+Copyright (C) 2026 Charlie Hamazato (chardidathing)
+
+The patches are changes to U-Boot and are licensed like it: GNU General Public
+License version 2, or (at your option) any later version. The build scripts,
+configuration and tests are under the same licence. It comes with no warranty.
+The full text is in the LICENSE file. Copyright and authorship notices must be
+kept, as the licence requires.
+
+patches/0012 adds Stephen Boyd's driver for the Qualcomm GENI SPI controller,
+from his U-Boot series, adapted for this board.

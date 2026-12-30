@@ -1,0 +1,122 @@
+leave things in order for the os, and never write to nvme
+
+- nvme: the controller gets a remove function, run before the os starts
+  (DM_FLAG_OS_PREPARE): normal shutdown notification, then disable. linux
+  then finds it the way depthcharge leaves it (disabled) instead of running
+  with queues in memory that's about to be reused.
+- nvme: CONFIG_NVME_WRITE. without it the block device has no write
+  operation, so no command, filesystem or usb gadget can change the disk.
+- arm64: mask debug, serror, irq and fiq before the jump, as the kernel's
+  boot protocol asks. disable_interrupts() is empty on arm64.
+- bootm: one more line after the devices are stopped, so the log shows that
+  u-boot got as far as the jump.
+- bootmenu: the entry that leaves the menu is called "u-boot prompt".
+
+diff --git a/arch/arm/cpu/armv8/cpu.c b/arch/arm/cpu/armv8/cpu.c
+index 82ecf02f..bff770f9 100644
+--- a/arch/arm/cpu/armv8/cpu.c
++++ b/arch/arm/cpu/armv8/cpu.c
+@@ -46,6 +46,11 @@ int cleanup_before_linux(void)
+ 	board_cleanup_before_linux();
+ 
+ 	disable_interrupts();
++	/*
++	 * disable_interrupts() does nothing on arm64. linux asks to be
++	 * entered with debug, serror, irq and fiq all masked.
++	 */
++	asm volatile("msr daifset, #0xf");
+ 
+ 	if (IS_ENABLED(CONFIG_CMO_BY_VA_ONLY)) {
+ 		/*
+diff --git a/boot/bootm.c b/boot/bootm.c
+index daf67be3..1787c752 100644
+--- a/boot/bootm.c
++++ b/boot/bootm.c
+@@ -1461,6 +1461,9 @@ void bootm_final(int flag)
+ 	 * of DMA operation or releasing device internal buffers.
+ 	 */
+ 	dm_remove_devices_active();
++
++	/* the last thing said before the os: the caches and mmu go off next */
++	printf("u-boot: devices stopped, handing over to the os now\n");
+ }
+ 
+ #else /* USE_HOSTCC */
+diff --git a/cmd/bootmenu.c b/cmd/bootmenu.c
+index 39fc16f8..d848db96 100644
+--- a/cmd/bootmenu.c
++++ b/cmd/bootmenu.c
+@@ -424,7 +424,7 @@ static struct bootmenu_data *bootmenu_create(int uefi, int delay)
+ 
+ 		/* Add Quit entry if exiting bootmenu is disabled */
+ 		if (!IS_ENABLED(CONFIG_BOOTMENU_DISABLE_UBOOT_CONSOLE))
+-			entry->title = strdup("0. Exit");
++			entry->title = strdup("0. u-boot prompt");
+ 		else
+ 			entry->title = strdup("0. Quit");
+ 
+diff --git a/drivers/nvme/Kconfig b/drivers/nvme/Kconfig
+index b69fc4ed..95c69298 100644
+--- a/drivers/nvme/Kconfig
++++ b/drivers/nvme/Kconfig
+@@ -21,6 +21,14 @@ config NVME_APPLE
+ 	  the command submission queue and the integration
+ 	  of an NVMMU that needs to be managed.
+ 
++config NVME_WRITE
++	bool "Allow writing to NVMe namespaces"
++	depends on NVME
++	default y
++	help
++	  Without this the NVMe block device has no write operation, so no
++	  command, filesystem or gadget can change what is on the disk.
++
+ config NVME_PCI
+ 	bool "NVM Express PCI device support"
+ 	depends on PCI
+diff --git a/drivers/nvme/nvme.c b/drivers/nvme/nvme.c
+index c4c34f27..b76ed431 100644
+--- a/drivers/nvme/nvme.c
++++ b/drivers/nvme/nvme.c
+@@ -814,7 +814,8 @@ static ulong nvme_blk_write(struct udevice *udev, lbaint_t blknr,
+ 
+ static const struct blk_ops nvme_blk_ops = {
+ 	.read	= nvme_blk_read,
+-	.write	= nvme_blk_write,
++	/* without CONFIG_NVME_WRITE nothing here can change what's on the disk */
++	.write	= IS_ENABLED(CONFIG_NVME_WRITE) ? nvme_blk_write : NULL,
+ };
+ 
+ U_BOOT_DRIVER(nvme_blk) = {
+diff --git a/drivers/nvme/nvme_pci.c b/drivers/nvme/nvme_pci.c
+index f9999599..dc300055 100644
+--- a/drivers/nvme/nvme_pci.c
++++ b/drivers/nvme/nvme_pci.c
+@@ -47,12 +47,27 @@ static int nvme_probe(struct udevice *udev)
+ 	return nvme_init(udev);
+ }
+ 
++/*
++ * the os finds a controller that was shut down and disabled, not one that's
++ * still running with queues in memory the os is about to reuse
++ */
++static int nvme_remove(struct udevice *udev)
++{
++	int ret = nvme_shutdown(udev);
++
++	printf("%s: shut down and disabled for the os: %d\n", udev->name, ret);
++
++	return 0;
++}
++
+ U_BOOT_DRIVER(nvme) = {
+ 	.name	= "nvme",
+ 	.id	= UCLASS_NVME,
+ 	.bind	= nvme_bind,
+ 	.probe	= nvme_probe,
++	.remove	= nvme_remove,
+ 	.priv_auto	= sizeof(struct nvme_dev),
++	.flags	= DM_FLAG_OS_PREPARE,
+ };
+ 
+ struct pci_device_id nvme_supported[] = {

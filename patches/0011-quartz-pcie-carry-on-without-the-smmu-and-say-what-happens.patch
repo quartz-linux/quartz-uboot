@@ -1,0 +1,284 @@
+diff --git a/drivers/core/device.c b/drivers/core/device.c
+index 6646358a..97310932 100644
+--- a/drivers/core/device.c
++++ b/drivers/core/device.c
+@@ -621,6 +621,8 @@ fail_uclass:
+ 			__func__, dev->name);
+ 	}
+ fail:
++	if (gd->flags & GD_FLG_RELOC)
++		printf("dm: probe of '%s' failed: %d\n", dev->name, ret);
+ 	dev_bic_flags(dev, DM_FLAG_ACTIVATED);
+ 
+ 	device_free(dev);
+diff --git a/drivers/iommu/iommu-uclass.c b/drivers/iommu/iommu-uclass.c
+index 31b40e57..9af2646a 100644
+--- a/drivers/iommu/iommu-uclass.c
++++ b/drivers/iommu/iommu-uclass.c
+@@ -58,10 +58,17 @@ static int dev_pci_iommu_enable(struct udevice *dev)
+ 		ret = uclass_get_device_by_phandle_id(UCLASS_IOMMU, phandle,
+ 						      &dev_iommu);
+ 		if (ret) {
+-			debug("%s: uclass_get_device_by_ofnode failed: %d\n",
+-			      __func__, ret);
++			/*
++			 * iommu-map points at an iommu with no driver here
++			 * (the smmu-v3 in front of pcie on x1e80100). failing
++			 * makes the root port's probe fail and takes the
++			 * whole controller down with it, so carry on without
++			 * one: the firmware did its own dma through it as is.
++			 */
++			printf("%s: no driver for the iommu in iommu-map (%d), going without\n",
++			       dev->name, ret);
+ 			free(iommu_map);
+-			return ret;
++			return 0;
+ 		}
+ 		dev->iommu = dev_iommu;
+ 		break;
+diff --git a/drivers/nvme/nvme.c b/drivers/nvme/nvme.c
+index c815a967..c4c34f27 100644
+--- a/drivers/nvme/nvme.c
++++ b/drivers/nvme/nvme.c
+@@ -854,7 +854,9 @@ int nvme_init(struct udevice *udev)
+ 
+ 	ret = nvme_configure_admin_queue(ndev);
+ 	if (ret) {
+-		log_debug("Unable to configure admin queue (err=%dE)\n", ret);
++		printf("%s: admin queue setup failed: %d, cc %08x csts %08x\n",
++		       udev->name, ret, readl(&ndev->bar->cc),
++		       readl(&ndev->bar->csts));
+ 		goto free_queue;
+ 	}
+ 
+@@ -871,7 +873,8 @@ int nvme_init(struct udevice *udev)
+ 
+ 	ret = nvme_setup_io_queues(ndev);
+ 	if (ret) {
+-		log_debug("Unable to setup I/O queues(err=%dE)\n", ret);
++		printf("%s: io queue setup failed: %d, csts %08x\n",
++		       udev->name, ret, readl(&ndev->bar->csts));
+ 		goto free_prp_pool;
+ 	}
+ 
+@@ -891,6 +894,8 @@ int nvme_init(struct udevice *udev)
+ 
+ 		memset(id, 0, sizeof(*id));
+ 		if (nvme_identify(ndev, i, 0, (dma_addr_t)(long)id)) {
++			printf("%s: identify of namespace %d failed\n",
++			       udev->name, i);
+ 			ret = -EIO;
+ 			goto free_id;
+ 		}
+diff --git a/drivers/nvme/nvme_pci.c b/drivers/nvme/nvme_pci.c
+index c24f8cf1..f9999599 100644
+--- a/drivers/nvme/nvme_pci.c
++++ b/drivers/nvme/nvme_pci.c
+@@ -7,6 +7,7 @@
+ #include <dm.h>
+ #include <init.h>
+ #include <pci.h>
++#include <asm/io.h>
+ #include "nvme.h"
+ 
+ static int nvme_bind(struct udevice *udev)
+@@ -34,6 +35,15 @@ static int nvme_probe(struct udevice *udev)
+ 	/* Turn on bus-mastering */
+ 	dm_pci_clrset_config16(udev, PCI_COMMAND, 0, PCI_COMMAND_MASTER);
+ 
++	printf("%s: bar0 mapped at %p\n", udev->name, ndev->bar);
++	if (!ndev->bar)
++		return -ENODEV;
++	printf("%s: cap %016llx vs %08x cc %08x csts %08x aqa %08x\n",
++	       udev->name,
++	       (u64)readl(&ndev->bar->cap) | (u64)readl((void *)&ndev->bar->cap + 4) << 32,
++	       readl(&ndev->bar->vs), readl(&ndev->bar->cc),
++	       readl(&ndev->bar->csts), readl(&ndev->bar->aqa));
++
+ 	return nvme_init(udev);
+ }
+ 
+diff --git a/drivers/pci/pci-uclass.c b/drivers/pci/pci-uclass.c
+index f4ce6301..5e071e87 100644
+--- a/drivers/pci/pci-uclass.c
++++ b/drivers/pci/pci-uclass.c
+@@ -991,6 +991,9 @@ int pci_bind_bus_devices(struct udevice *bus)
+ 		pci_bus_read_config(bus, bdf, PCI_CLASS_REVISION, &class,
+ 				    PCI_SIZE_32);
+ 		class >>= 8;
++		printf("pci: found %02x:%02x.%x %04lx:%04lx class %06lx header %02lx\n",
++		       PCI_BUS(bdf), PCI_DEV(bdf), PCI_FUNC(bdf), vendor, device,
++		       class, header_type);
+ 
+ 		/* Find this device in the device tree */
+ 		ret = pci_bus_find_devfn(bus, PCI_MASK_BUS(bdf), &dev);
+@@ -1019,8 +1022,13 @@ int pci_bind_bus_devices(struct udevice *bus)
+ 		}
+ 		if (ret == -EPERM)
+ 			continue;
+-		else if (ret)
++		else if (ret) {
++			printf("pci: no driver bound to it: %d\n", ret);
+ 			return ret;
++		}
++		printf("pci:   bound to '%s' (driver %s, %s devicetree node)\n",
++		       dev->name, dev->driver->name,
++		       dev_has_ofnode(dev) ? "has a" : "no");
+ 
+ 		/* Update the platform data */
+ 		pplat = dev_get_parent_plat(dev);
+@@ -1237,17 +1245,25 @@ static int pci_uclass_post_probe(struct udevice *bus)
+ 	struct pci_controller *hose = dev_get_uclass_priv(bus);
+ 	int ret;
+ 
+-	debug("%s: probing bus %d\n", __func__, dev_seq(bus));
++	printf("pci: scanning bus %d (%s)\n", dev_seq(bus), bus->name);
+ 	ret = pci_bind_bus_devices(bus);
+-	if (ret)
++	if (ret) {
++		printf("pci: bus %d: binding devices failed: %d\n",
++		       dev_seq(bus), ret);
+ 		return log_msg_ret("bind", ret);
++	}
+ 
+ 	if (CONFIG_IS_ENABLED(PCI_PNP) && ll_boot_init() &&
+ 	    (!hose->skip_auto_config_until_reloc ||
+ 	     (gd->flags & GD_FLG_RELOC))) {
+ 		ret = pci_auto_config_devices(bus);
+-		if (ret < 0)
++		if (ret < 0) {
++			printf("pci: bus %d: configuring devices failed: %d\n",
++			       dev_seq(bus), ret);
+ 			return log_msg_ret("cfg", ret);
++		}
++		printf("pci: bus %d done, last bus below it %d\n",
++		       dev_seq(bus), ret);
+ 	}
+ 
+ #if defined(CONFIG_X86) && defined(CONFIG_HAVE_FSP)
+diff --git a/drivers/pci/pcie_dw_qcom.c b/drivers/pci/pcie_dw_qcom.c
+index e75516a0..3076c1c1 100644
+--- a/drivers/pci/pcie_dw_qcom.c
++++ b/drivers/pci/pcie_dw_qcom.c
+@@ -481,6 +481,35 @@ static int qcom_pcie_parse_dt(struct udevice *dev)
+  * wrapper so an untouched controller's core isn't accessed) and the link is
+  * up, use it as it is instead of resetting everything.
+  */
++static void qcom_pcie_dump(struct qcom_pcie *priv, const char *when)
++{
++	int i;
++
++	printf("PCIE %s: parf ltssm %08x dbi_base %08x slv_size %08x sys_ctrl %08x pm_ctrl %08x\n",
++	       when, readl(priv->parf + PARF_LTSSM),
++	       readl(priv->parf + PARF_DBI_BASE_ADDR),
++	       readl(priv->parf + PARF_SLV_ADDR_SPACE_SIZE),
++	       readl(priv->parf + PARF_SYS_CTRL),
++	       readl(priv->parf + PARF_PM_CTRL));
++	printf("PCIE %s: root port id %08x cmd/status %08x buses %08x memwin %08x\n",
++	       when, readl(priv->dw.dbi_base + PCI_VENDOR_ID),
++	       readl(priv->dw.dbi_base + PCI_COMMAND),
++	       readl(priv->dw.dbi_base + PCI_PRIMARY_BUS),
++	       readl(priv->dw.dbi_base + PCI_MEMORY_BASE));
++	for (i = 0; i < 4; i++) {
++		void *r = priv->dw.atu_base + PCIE_GET_ATU_OUTB_UNR_REG_OFFSET(i);
++
++		printf("PCIE %s: atu%d ctrl %08x %08x base %08x%08x limit %08x target %08x%08x\n",
++		       when, i, readl(r + PCIE_ATU_UNR_REGION_CTRL1),
++		       readl(r + PCIE_ATU_UNR_REGION_CTRL2),
++		       readl(r + PCIE_ATU_UNR_UPPER_BASE),
++		       readl(r + PCIE_ATU_UNR_LOWER_BASE),
++		       readl(r + PCIE_ATU_UNR_LIMIT),
++		       readl(r + PCIE_ATU_UNR_UPPER_TARGET),
++		       readl(r + PCIE_ATU_UNR_LOWER_TARGET));
++	}
++}
++
+ static bool qcom_pcie_keep_firmware_link(struct qcom_pcie *priv)
+ {
+ 	if (clk_enable_bulk(&priv->clks))
+@@ -490,6 +519,7 @@ static bool qcom_pcie_keep_firmware_link(struct qcom_pcie *priv)
+ 	if (!qcom_pcie_wait_link_up(priv))
+ 		return false;
+ 
++	qcom_pcie_dump(priv, "as the firmware left it");
+ 	pcie_dw_setup_host(&priv->dw);
+ 
+ 	return true;
+@@ -537,17 +567,69 @@ static int qcom_pcie_probe(struct udevice *dev)
+ 	else
+ 		printf("PCIE-%d: Link up timeout\n", dev_seq(dev));
+ 
+-	return pcie_dw_prog_outbound_atu_unroll(&priv->dw,
+-						PCIE_ATU_REGION_INDEX0,
+-						PCIE_ATU_TYPE_MEM,
+-						priv->dw.mem.phys_start,
+-						priv->dw.mem.bus_start,
+-						priv->dw.mem.size);
++	printf("PCIE-%d: config window %p size %llx, io %llx size %llx, mem %llx -> %llx size %llx\n",
++	       dev_seq(dev), priv->dw.cfg_base, (u64)priv->dw.cfg_size,
++	       (u64)priv->dw.io.phys_start, (u64)priv->dw.io.size,
++	       (u64)priv->dw.mem.phys_start, (u64)priv->dw.mem.bus_start,
++	       (u64)priv->dw.mem.size);
++
++	ret = pcie_dw_prog_outbound_atu_unroll(&priv->dw,
++					       PCIE_ATU_REGION_INDEX0,
++					       PCIE_ATU_TYPE_MEM,
++					       priv->dw.mem.phys_start,
++					       priv->dw.mem.bus_start,
++					       priv->dw.mem.size);
++	if (ret)
++		printf("PCIE-%d: programming the memory window failed: %d\n",
++		       dev_seq(dev), ret);
++	qcom_pcie_dump(priv, "after setup");
++
++	return ret;
++}
++
++/*
++ * with the link down nothing answers behind the root port, and what the
++ * controller does with a config access then isn't something to find out
++ * during a bus scan. same rule as linux's dw_pcie_valid_device().
++ */
++static bool qcom_pcie_dev_reachable(struct qcom_pcie *priv, pci_dev_t bdf)
++{
++	u8 offset;
++
++	if (PCI_BUS(bdf) == priv->dw.first_busno)
++		return true;
++
++	offset = pcie_dw_find_capability(&priv->dw, PCI_CAP_ID_EXP);
++
++	return readw(priv->dw.dbi_base + offset + PCI_EXP_LNKSTA) &
++	       PCI_EXP_LNKSTA_DLLLA;
++}
++
++static int qcom_pcie_read_config(const struct udevice *bus, pci_dev_t bdf,
++				 uint offset, ulong *valuep,
++				 enum pci_size_t size)
++{
++	if (!qcom_pcie_dev_reachable(dev_get_priv(bus), bdf)) {
++		*valuep = pci_get_ff(size);
++		return 0;
++	}
++
++	return pcie_dw_read_config(bus, bdf, offset, valuep, size);
++}
++
++static int qcom_pcie_write_config(struct udevice *bus, pci_dev_t bdf,
++				  uint offset, ulong value,
++				  enum pci_size_t size)
++{
++	if (!qcom_pcie_dev_reachable(dev_get_priv(bus), bdf))
++		return 0;
++
++	return pcie_dw_write_config(bus, bdf, offset, value, size);
+ }
+ 
+ static const struct dm_pci_ops qcom_pcie_ops = {
+-	.read_config	= pcie_dw_read_config,
+-	.write_config	= pcie_dw_write_config,
++	.read_config	= qcom_pcie_read_config,
++	.write_config	= qcom_pcie_write_config,
+ };
+ 
+ static const struct qcom_pcie_ops ops_1_9_0 = {

@@ -1,0 +1,50 @@
+diff --git a/drivers/pci/pcie_dw_qcom.c b/drivers/pci/pcie_dw_qcom.c
+index ce6b4d97..6b3b5e14 100644
+--- a/drivers/pci/pcie_dw_qcom.c
++++ b/drivers/pci/pcie_dw_qcom.c
+@@ -469,6 +469,26 @@ static int qcom_pcie_parse_dt(struct udevice *dev)
+ 	return 0;
+ }
+ 
++/*
++ * coreboot trains the nvme link and depthcharge leaves it up, with clocks,
++ * phy and supply on. if this controller was started (LTSSM_EN, read from the
++ * wrapper so an untouched controller's core isn't accessed) and the link is
++ * up, use it as it is instead of resetting everything.
++ */
++static bool qcom_pcie_keep_firmware_link(struct qcom_pcie *priv)
++{
++	if (clk_enable_bulk(&priv->clks))
++		return false;
++	if (!(readl(priv->parf + PARF_LTSSM) & LTSSM_EN))
++		return false;
++	if (!qcom_pcie_wait_link_up(priv))
++		return false;
++
++	pcie_dw_setup_host(&priv->dw);
++
++	return true;
++}
++
+ /**
+  * qcom_pcie_probe() - Probe the PCIe bus for active link
+  *
+@@ -493,10 +513,14 @@ static int qcom_pcie_probe(struct udevice *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = qcom_pcie_init_port(dev);
+-	if (ret) {
+-		dm_gpio_free(dev, &priv->rst_gpio);
+-		return ret;
++	if (qcom_pcie_keep_firmware_link(priv)) {
++		printf("PCIE-%d: keeping the firmware's link\n", dev_seq(dev));
++	} else {
++		ret = qcom_pcie_init_port(dev);
++		if (ret) {
++			dm_gpio_free(dev, &priv->rst_gpio);
++			return ret;
++		}
+ 	}
+ 
+ 	if (qcom_pcie_wait_link_up(priv))

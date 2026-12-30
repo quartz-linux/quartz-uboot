@@ -1,0 +1,20 @@
+diff --git a/arch/arm/lib/relocate_64.S b/arch/arm/lib/relocate_64.S
+index 495a5f03..db11391e 100644
+--- a/arch/arm/lib/relocate_64.S
++++ b/arch/arm/lib/relocate_64.S
+@@ -84,7 +84,14 @@ relocate_done:
+ 2:	mrs	x0, sctlr_el2
+ 	b	0f
+ 1:	mrs	x0, sctlr_el1
+-0:	tbz	w0, #2, 5f	/* skip flushing cache if disabled */
++0:
++	/*
++	 * the previous stage can hand over with the i-cache on and the d-cache
++	 * off (depthcharge does), so this can't depend on the d-cache bit below
++	 */
++	ic	iallu
++	isb	sy
++	tbz	w0, #2, 5f	/* skip flushing cache if disabled */
+ 	tbz	w0, #12, 4f	/* skip invalidating i-cache if disabled */
+ 	ic	iallu		/* i-cache invalidate all */
+ 	isb	sy

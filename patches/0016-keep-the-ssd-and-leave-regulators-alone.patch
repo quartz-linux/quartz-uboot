@@ -1,0 +1,376 @@
+after the first run on the laptop: don't lose the ssd, don't touch regulators
+
+the boot image found the ssd's pcie link in recovery one or two seconds
+after the handoff (ltssm state 0d, with the data link bit still set), went
+ahead, and the link dropped and stayed down. earlier images looked 35 to 60
+seconds in and found it in L0.
+
+- pinctrl-qcom: applying a pin state cleared the output enable of every pin
+  it touched, also of pins that stay gpios. a pin the firmware drives then
+  floats until its gpio is requested. on quartz that hits the ssd's power
+  switch (gpio18, when the fixed regulator is probed at start-up) and its
+  PERST# (gpio152, when the controller is probed). now only pins that leave
+  gpio function lose it.
+- regulator: CONFIG_DM_REGULATOR_NO_AUTOSET. no always-on or boot-on
+  regulator is probed and written at start-up. the firmware's state stands
+  until a driver asks for something.
+- pcie_dw_qcom: "link up" now means L0 with the data link up for 50 ms on
+  end, waited for up to 5 seconds, before anything is written and again
+  after. a link that was up is not sent through a speed change. if the
+  firmware's link doesn't hold, the controller is brought up from scratch
+  (reset, phy, PERST#, training) instead of scanning a dead bus.
+- blsmenu: an empty menu gets a first line saying why.
+
+diff --git a/cmd/blsmenu.c b/cmd/blsmenu.c
+index 550f5b41..2c65b596 100644
+--- a/cmd/blsmenu.c
++++ b/cmd/blsmenu.c
+@@ -61,6 +61,8 @@ static struct bls_entry entries[MAX_ENTRIES];
+ static int entry_count;
+ static char *saved_entry;
+ static char *kernelopts;
++/* what the last scan came across, to say why a menu is empty */
++static int seen_disks, seen_filesystems, seen_files;
+ 
+ /* where the entries directory can be: a /boot partition, /boot as a
+  * directory, and /boot inside fedora's btrfs root subvolume */
+@@ -302,6 +304,7 @@ static void scan_dir(struct blk_desc *desc, int part, const char *prefix)
+ 		found++;
+ 	}
+ 	fs_closedir(dirs);
++	seen_files += found;
+ 
+ 	printf("blsmenu: %s %d:%d %s: %d entry files\n", desc->bdev->name,
+ 	       desc->devnum, part, dir, found);
+@@ -357,15 +360,21 @@ static int do_scan(int argc, char *const argv[])
+ 	 * with a controller named, only that one is started. "pci enum" would
+ 	 * start every controller, including ones the firmware left off.
+ 	 */
+-	if (IS_ENABLED(CONFIG_PCI) && argc > 0) {
+-		int ret = uclass_get_device_by_name(UCLASS_PCI, argv[0], &dev);
++	const char *why = NULL;
++	char reason[120];
++	int ctrl_ret = 0;
+ 
+-		if (ret)
++	if (IS_ENABLED(CONFIG_PCI) && argc > 0) {
++		ctrl_ret = uclass_get_device_by_name(UCLASS_PCI, argv[0], &dev);
++		if (ctrl_ret)
+ 			printf("blsmenu: pci controller %s: error %d\n",
+-			       argv[0], ret);
++			       argv[0], ctrl_ret);
+ 	}
+ 	if (IS_ENABLED(CONFIG_NVME))
+ 		nvme_scan_namespace();
++	seen_disks = 0;
++	seen_filesystems = 0;
++	seen_files = 0;
+ 
+ 	for (i = 0; i < entry_count; i++)
+ 		free_entry(&entries[i]);
+@@ -380,6 +389,7 @@ static int do_scan(int argc, char *const argv[])
+ 		struct disk_partition info;
+ 		int part, first = 1, last = 64;
+ 
++		seen_disks++;
+ 		if (desc->part_type == PART_TYPE_UNKNOWN)
+ 			first = last = 0;
+ 		for (part = first; part <= last; part++) {
+@@ -389,6 +399,7 @@ static int do_scan(int argc, char *const argv[])
+ 			if (mount(desc, part))
+ 				continue;
+ 			fs_close();
++			seen_filesystems++;
+ 			for (i = 0; i < ARRAY_SIZE(prefixes); i++)
+ 				scan_dir(desc, part, prefixes[i]);
+ 		}
+@@ -398,6 +409,40 @@ static int do_scan(int argc, char *const argv[])
+ 		if (saved_entry && !strcmp(saved_entry, entries[n].id))
+ 			def = n;
+ 
++	/*
++	 * an empty menu says why, as its first line: that's the one place on
++	 * the screen that's still there once the menu is drawn
++	 */
++	if (!entry_count) {
++		struct udevice *nvme = NULL;
++
++		if (IS_ENABLED(CONFIG_NVME))
++			uclass_first_device(UCLASS_NVME, &nvme);
++		if (ctrl_ret) {
++			snprintf(reason, sizeof(reason),
++				 "pci controller %s did not start (error %d)",
++				 argv[0], ctrl_ret);
++			why = reason;
++		} else if (!seen_disks && argc > 0 && !nvme) {
++			why = "no drive answered on the pcie link (link down?)";
++		} else if (!seen_disks) {
++			why = "no disk found";
++		} else if (!seen_filesystems) {
++			why = "the disk has no filesystem u-boot can read";
++		} else if (!seen_files) {
++			snprintf(reason, sizeof(reason),
++				 "none of %d filesystems has loader/entries",
++				 seen_filesystems);
++			why = reason;
++		} else {
++			snprintf(reason, sizeof(reason),
++				 "all %d entry files were skipped, see the log",
++				 seen_files);
++			why = reason;
++		}
++		printf("blsmenu: no boot entries found: %s\n", why);
++	}
++
+ 	for (n = 0; n < entry_count; n++) {
+ 		struct bls_entry *e = &entries[n];
+ 		char *p;
+@@ -414,6 +459,11 @@ static int do_scan(int argc, char *const argv[])
+ 		       def == n ? "*" : " ",
+ 		       e->title ? e->title : e->id, e->id, e->kernel);
+ 	}
++	if (why) {
++		snprintf(buf, sizeof(buf),
++			 "no boot entries found: %s=bootmenu", why);
++		set_menu_var(n++, buf);
++	}
+ 	/* the board's own menu lines follow the boot entries */
+ 	for (i = 0; i < MAX_EXTRA_ITEMS; i++) {
+ 		char name[20];
+@@ -424,10 +474,11 @@ static int do_scan(int argc, char *const argv[])
+ 		set_menu_var(n++, env_get(name));
+ 	}
+ 	/* clear what an earlier scan may have left behind */
+-	for (i = n; i < MAX_ENTRIES + MAX_EXTRA_ITEMS; i++)
++	for (i = n; i < MAX_ENTRIES + MAX_EXTRA_ITEMS + 1; i++)
+ 		set_menu_var(i, NULL);
+ 
+-	printf("blsmenu: %d entries, default %s%s\n", entry_count,
++	if (entry_count)
++		printf("blsmenu: %d entries, default %s%s\n", entry_count,
+ 	       saved_entry ? saved_entry : "not set in grubenv",
+ 	       saved_entry && entry_count && strcmp(saved_entry, entries[def].id) ?
+ 	       " (not among them, using the first)" : "");
+diff --git a/drivers/pci/pcie_dw_common.c b/drivers/pci/pcie_dw_common.c
+index 4113a9f0..5b7dcf38 100644
+--- a/drivers/pci/pcie_dw_common.c
++++ b/drivers/pci/pcie_dw_common.c
+@@ -396,8 +396,9 @@ void pcie_dw_setup_host(struct pcie_dw *pci)
+ 	/* Better disable write permission right after the update */
+ 	dw_pcie_dbi_write_enable(pci, false);
+ 
+-	setbits_le32(pci->dbi_base + PCIE_LINK_WIDTH_SPEED_CONTROL,
+-		     PORT_LOGIC_SPEED_CHANGE);
++	if (!pci->keep_link)
++		setbits_le32(pci->dbi_base + PCIE_LINK_WIDTH_SPEED_CONTROL,
++			     PORT_LOGIC_SPEED_CHANGE);
+ 
+ 	for (ret = 0; ret < hose->region_count; ret++) {
+ 		if (hose->regions[ret].flags == PCI_REGION_IO) {
+diff --git a/drivers/pci/pcie_dw_common.h b/drivers/pci/pcie_dw_common.h
+index 5fa50f3d..c03d6565 100644
+--- a/drivers/pci/pcie_dw_common.h
++++ b/drivers/pci/pcie_dw_common.h
+@@ -126,6 +126,8 @@ struct pcie_dw {
+ 	fdt_size_t cfg_size;
+ 
+ 	int first_busno;
++	/* the link is already trained: don't ask for a speed change */
++	bool keep_link;
+ 
+ 	/* IO, MEM & PREFETCH PCI regions */
+ 	struct pci_region io;
+diff --git a/drivers/pci/pcie_dw_qcom.c b/drivers/pci/pcie_dw_qcom.c
+index 3076c1c1..dd7c0887 100644
+--- a/drivers/pci/pcie_dw_qcom.c
++++ b/drivers/pci/pcie_dw_qcom.c
+@@ -8,6 +8,7 @@
+ #include <power-domain.h>
+ #include <reset.h>
+ #include <syscon.h>
++#include <time.h>
+ #include <malloc.h>
+ #include <power/regulator.h>
+ #include <asm/io.h>
+@@ -510,19 +511,73 @@ static void qcom_pcie_dump(struct qcom_pcie *priv, const char *when)
+ 	}
+ }
+ 
+-static bool qcom_pcie_keep_firmware_link(struct qcom_pcie *priv)
++#define LTSSM_STATE_MASK	GENMASK(5, 0)
++#define LTSSM_STATE_L0		0x11
++
++/*
++ * waits until the link has been in L0 with the data link layer up for 50 ms
++ * on end. a single look can catch a link that's in recovery and on its way
++ * down, which is what happened on quartz a second after the handoff.
++ */
++static bool qcom_pcie_wait_link_settled(struct qcom_pcie *priv, int id,
++					const char *when, uint timeout_ms)
++{
++	u8 offset = pcie_dw_find_capability(&priv->dw, PCI_CAP_ID_EXP);
++	u32 state, last = ~0, first = ~0;
++	ulong start = get_timer(0);
++	int good = 0;
++
++	do {
++		state = readl(priv->parf + PARF_LTSSM) & LTSSM_STATE_MASK;
++		if (first == ~0)
++			first = state;
++		if (state != last && last != ~0 && get_timer(start) < 200)
++			printf("PCIE-%d: %s: ltssm state %02x -> %02x after %lu ms\n",
++			       id, when, last, state, get_timer(start));
++		last = state;
++		if (state == LTSSM_STATE_L0 &&
++		    (readw(priv->dw.dbi_base + offset + PCI_EXP_LNKSTA) &
++		     PCI_EXP_LNKSTA_DLLLA))
++			good++;
++		else
++			good = 0;
++		if (good == 5) {
++			printf("PCIE-%d: %s: link is up and steady after %lu ms (ltssm state was %02x at first)\n",
++			       id, when, get_timer(start), first);
++			return true;
++		}
++		mdelay(10);
++	} while (get_timer(start) < timeout_ms);
++
++	printf("PCIE-%d: %s: link is NOT up after %u ms (ltssm state %02x, was %02x at first)\n",
++	       id, when, timeout_ms, state, first);
++
++	return false;
++}
++
++/* the firmware started this controller: its LTSSM_EN is set */
++static bool qcom_pcie_started_by_firmware(struct qcom_pcie *priv)
+ {
+ 	if (clk_enable_bulk(&priv->clks))
+ 		return false;
+-	if (!(readl(priv->parf + PARF_LTSSM) & LTSSM_EN))
+-		return false;
+-	if (!qcom_pcie_wait_link_up(priv))
+-		return false;
+ 
++	return readl(priv->parf + PARF_LTSSM) & LTSSM_EN;
++}
++
++static bool qcom_pcie_keep_firmware_link(struct qcom_pcie *priv, int id)
++{
+ 	qcom_pcie_dump(priv, "as the firmware left it");
++	if (!qcom_pcie_wait_link_settled(priv, id, "as the firmware left it",
++					 5000))
++		return false;
++
++	/* a trained link doesn't need to be sent through a speed change */
++	priv->dw.keep_link = true;
+ 	pcie_dw_setup_host(&priv->dw);
++	priv->dw.keep_link = false;
+ 
+-	return true;
++	return qcom_pcie_wait_link_settled(priv, id, "after u-boot's setup",
++					   3000);
+ }
+ 
+ /**
+@@ -549,14 +604,25 @@ static int qcom_pcie_probe(struct udevice *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (qcom_pcie_keep_firmware_link(priv)) {
++	if (qcom_pcie_started_by_firmware(priv) &&
++	    qcom_pcie_keep_firmware_link(priv, dev_seq(dev))) {
+ 		printf("PCIE-%d: keeping the firmware's link\n", dev_seq(dev));
+ 	} else {
++		/*
++		 * either the firmware never started this controller or its
++		 * link didn't hold. nothing is lost by starting from scratch:
++		 * reset, phy, PERST#, training.
++		 */
++		printf("PCIE-%d: bringing the link up from scratch\n",
++		       dev_seq(dev));
+ 		ret = qcom_pcie_init_port(dev);
+ 		if (ret) {
++			printf("PCIE-%d: that failed: %d\n", dev_seq(dev), ret);
+ 			dm_gpio_free(dev, &priv->rst_gpio);
+ 			return ret;
+ 		}
++		qcom_pcie_wait_link_settled(priv, dev_seq(dev),
++					    "after a full bring-up", 3000);
+ 	}
+ 
+ 	if (qcom_pcie_wait_link_up(priv))
+@@ -565,7 +631,8 @@ static int qcom_pcie_probe(struct udevice *dev)
+ 		       pcie_dw_get_link_width(&priv->dw),
+ 		       hose->first_busno);
+ 	else
+-		printf("PCIE-%d: Link up timeout\n", dev_seq(dev));
++		printf("PCIE-%d: NO LINK. nothing behind this controller can be reached\n",
++		       dev_seq(dev));
+ 
+ 	printf("PCIE-%d: config window %p size %llx, io %llx size %llx, mem %llx -> %llx size %llx\n",
+ 	       dev_seq(dev), priv->dw.cfg_base, (u64)priv->dw.cfg_size,
+diff --git a/drivers/pinctrl/qcom/pinctrl-qcom.c b/drivers/pinctrl/qcom/pinctrl-qcom.c
+index c95db56b..b9085285 100644
+--- a/drivers/pinctrl/qcom/pinctrl-qcom.c
++++ b/drivers/pinctrl/qcom/pinctrl-qcom.c
+@@ -155,8 +155,15 @@ static int msm_pinmux_set(struct udevice *dev, unsigned int pin_selector,
+ 	if (qcom_is_special_pin(&priv->data->pin_data, pin_selector))
+ 		return 0;
+ 
++	/*
++	 * a pin that stays a gpio keeps its direction. clearing the output
++	 * enable here makes a pin the firmware drives float until its gpio is
++	 * requested again, and on quartz two of those are the ssd's power
++	 * switch and its PERST#.
++	 */
+ 	clrsetbits_le32(priv->base + GPIO_CONFIG_REG(priv, pin_selector),
+-			TLMM_FUNC_SEL_MASK | TLMM_GPIO_OE_MASK, func << 2);
++			TLMM_FUNC_SEL_MASK | (func ? TLMM_GPIO_OE_MASK : 0),
++			func << 2);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/power/regulator/Kconfig b/drivers/power/regulator/Kconfig
+index dbd24415..b73dd9e4 100644
+--- a/drivers/power/regulator/Kconfig
++++ b/drivers/power/regulator/Kconfig
+@@ -1,3 +1,14 @@
++config DM_REGULATOR_NO_AUTOSET
++	bool "Don't set up always-on and boot-on regulators"
++	depends on DM_REGULATOR
++	help
++	  Normally every regulator marked regulator-always-on or
++	  regulator-boot-on is probed at start-up, has its voltage (and for
++	  some drivers its mode) written and is switched on. With this option
++	  none of that happens: a regulator is only touched when a driver that
++	  uses it asks. For a board whose firmware has already set everything
++	  up and whose OS expects to find it that way.
++
+ config DM_REGULATOR
+ 	bool "Enable Driver Model for REGULATOR drivers (UCLASS_REGULATOR)"
+ 	depends on DM
+diff --git a/drivers/power/regulator/regulator-uclass.c b/drivers/power/regulator/regulator-uclass.c
+index 388c8885..bbea5f75 100644
+--- a/drivers/power/regulator/regulator-uclass.c
++++ b/drivers/power/regulator/regulator-uclass.c
+@@ -330,6 +330,10 @@ int regulator_autoset(struct udevice *dev)
+ 	if (uc_pdata->flags & REGULATOR_FLAG_AUTOSET_DONE)
+ 		return -EALREADY;
+ 
++	/* the firmware's state stands until a consumer asks for something */
++	if (IS_ENABLED(CONFIG_DM_REGULATOR_NO_AUTOSET))
++		return -EMEDIUMTYPE;
++
+ 	ret = regulator_set_suspend_enable(dev, uc_pdata->suspend_on);
+ 	if (ret == -ENOSYS)
+ 		ret = 0;
+@@ -488,7 +492,8 @@ static int regulator_post_bind(struct udevice *dev)
+ 	 * regulator-boot-on DT property, trigger probe() to
+ 	 * configure its default state during startup.
+ 	 */
+-	if (uc_pdata->always_on || uc_pdata->boot_on)
++	if ((uc_pdata->always_on || uc_pdata->boot_on) &&
++	    !IS_ENABLED(CONFIG_DM_REGULATOR_NO_AUTOSET))
+ 		dev_or_flags(dev, DM_FLAG_PROBE_AFTER_BIND);
+ 
+ 	return 0;

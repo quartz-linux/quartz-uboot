@@ -1,0 +1,24 @@
+diff --git a/drivers/pci/pcie_dw_qcom.c b/drivers/pci/pcie_dw_qcom.c
+index ce6b4d97..6beaa65c 100644
+--- a/drivers/pci/pcie_dw_qcom.c
++++ b/drivers/pci/pcie_dw_qcom.c
+@@ -437,6 +437,10 @@ static int qcom_pcie_parse_dt(struct udevice *dev)
+ 
+ 	ret = gpio_request_by_name(dev, "perst-gpios", 0,
+ 				   &priv->rst_gpio, GPIOD_IS_OUT);
++	/* newer devicetrees describe the reset gpio and the phy in the root port node */
++	if (ret)
++		ret = gpio_request_by_name_nodev(dev_read_first_subnode(dev), "reset-gpios", 0,
++						 &priv->rst_gpio, GPIOD_IS_OUT);
+ 	if (ret) {
+ 		dev_err(dev, "failed to find reset-gpios property\n");
+ 		return ret;
+@@ -455,6 +459,8 @@ static int qcom_pcie_parse_dt(struct udevice *dev)
+ 	}
+ 
+ 	ret = generic_phy_get_by_index(dev, 0, &priv->phy);
++	if (ret)
++		ret = generic_phy_get_by_index_nodev(dev_read_first_subnode(dev), 0, &priv->phy);
+ 	if (ret) {
+ 		dev_err(dev, "failed to get pcie phy (%d)\n", ret);
+ 		return ret;
